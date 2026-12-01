@@ -36,11 +36,11 @@ must-gather-operator/
 
 | Dependency | Version | Purpose |
 |---|---|---|
-| controller-runtime | v0.21.0 | Controller manager, reconciler, client, predicates |
+| controller-runtime | v0.25.3 | Controller manager, reconciler, client, predicates |
 | operator-sdk | 1.21.0 | Project scaffolding (version marker only) |
 | operator-utils (redhat-cop) | v1.3.7 | `ReconcilerBase`: `ManageError`, `ManageSuccess`, `CreateResourceIfNotExists`, `DeleteResourcesIfExist` |
 | operator-custom-metrics | v0.5.0 | OSD metrics server on port 8080 |
-| operator-lib | v0.11.0 | Leader election (`leader.Become`), proxy env reading |
+| operator-lib | v0.19.0 | Leader election (`leader.Become`), proxy env reading |
 
 ## Single Controller Design
 

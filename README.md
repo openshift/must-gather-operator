@@ -135,10 +135,10 @@ On CR deletion, the finalizer performs this same cleanup only when retention is 
 | Language | Go 1.26.0 |
 | API version | `operator.openshift.io/v1` (GA). `v1alpha1` deprecated but still served. |
 | CRD types | `api/v1/mustgather_types.go` (primary); `api/v1alpha1/` retained for backward compat |
-| Framework | [controller-runtime](https://github.com/kubernetes-sigs/controller-runtime) v0.21.0 |
-| Kubernetes client | client-go v0.33.3 |
-| Testing | [Ginkgo](https://github.com/onsi/ginkgo) v2 / [Gomega](https://github.com/onsi/gomega) v1.36 |
-| Metrics | [Prometheus client_golang](https://github.com/prometheus/client_golang) v1.22, [operator-custom-metrics](https://github.com/openshift/operator-custom-metrics) |
+| Framework | [controller-runtime](https://github.com/kubernetes-sigs/controller-runtime) v0.25.3 |
+| Kubernetes client | client-go v0.37.3 |
+| Testing | [Ginkgo](https://github.com/onsi/ginkgo) v2 / [Gomega](https://github.com/onsi/gomega) v1.44 |
+| Metrics | [Prometheus client_golang](https://github.com/prometheus/client_golang) v1.25, [operator-custom-metrics](https://github.com/openshift/operator-custom-metrics) |
 | SFTP | [pkg/sftp](https://github.com/pkg/sftp) v1.13 |
 | Build system | Makefile with [openshift-eng boilerplate](boilerplate/) |
 | FIPS | Enabled by default (BoringCrypto) |
