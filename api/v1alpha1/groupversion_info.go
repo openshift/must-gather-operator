@@ -15,8 +15,8 @@ limitations under the License.
 */
 
 // Package v1alpha1 contains API Schema definitions for the operator v1alpha1 API group
-//+kubebuilder:object:generate=true
-//+groupName=operator.openshift.io
+// +kubebuilder:object:generate=true
+// +groupName=operator.openshift.io
 package v1alpha1
 
 import (
@@ -29,7 +29,7 @@ var (
 	GroupVersion = schema.GroupVersion{Group: "operator.openshift.io", Version: "v1alpha1"}
 
 	// SchemeBuilder is used to add go types to the GroupVersionKind scheme
-	SchemeBuilder = &scheme.Builder{GroupVersion: GroupVersion}
+	SchemeBuilder = &scheme.Builder{GroupVersion: GroupVersion} //nolint:staticcheck // SA1019: kubebuilder scaffold; moving to apimachinery's runtime.SchemeBuilder is a separate change
 
 	// AddToScheme adds the types in this group-version to the given scheme.
 	AddToScheme = SchemeBuilder.AddToScheme
