@@ -181,7 +181,7 @@ func main() {
 	setupLog.Info("operator service account", "name", operatorSAName)
 
 	if err = (&mustgather.MustGatherReconciler{
-		ReconcilerBase:             util.NewReconcilerBase(mgr.GetClient(), mgr.GetScheme(), mgr.GetConfig(), mgr.GetEventRecorderFor("must-gather-controller"), mgr.GetAPIReader()),
+		ReconcilerBase:             util.NewReconcilerBase(mgr.GetClient(), mgr.GetScheme(), mgr.GetConfig(), mgr.GetEventRecorderFor("must-gather-controller"), mgr.GetAPIReader()), //nolint:staticcheck // SA1019: operator-utils ReconcilerBase needs a record.EventRecorder (core/v1 Events API)
 		TrustedCAConfigMap:         trustedCAConfigMapName,
 		OperatorNamespace:          operatorNamespace,
 		DefaultMustGatherImage:     defaultMustGatherImage,
