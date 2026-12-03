@@ -32,6 +32,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -144,6 +145,7 @@ func init() {
 	utilruntime.Must(mustgatherv1alpha1.AddToScheme(testScheme))
 	utilruntime.Must(appsv1.AddToScheme(testScheme))
 	utilruntime.Must(corev1.AddToScheme(testScheme))
+	utilruntime.Must(networkingv1.AddToScheme(testScheme))
 	utilruntime.Must(rbacv1.AddToScheme(testScheme))
 	utilruntime.Must(batchv1.AddToScheme(testScheme))
 	utilruntime.Must(imagev1.AddToScheme(testScheme))
@@ -3829,6 +3831,87 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 			assertRejectedWithNoWorkloads("hypershift", "hypershift", adminClient.Create(testCtx, mg))
 		})
 
+	})
+
+	ginkgo.Context("Managed baseline NetworkPolicy admission", func() {
+		const vapName = "protect-must-gather-default-networkpolicy"
+
+		ginkgo.BeforeAll(func() {
+			ginkgo.By("Waiting for baseline NetworkPolicy ValidatingAdmissionPolicy")
+			vap := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+			Eventually(func() error {
+				return adminClient.Get(testCtx, client.ObjectKey{Name: vapName}, vap)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(Succeed(),
+				"ValidatingAdmissionPolicy %q should be created by the operator", vapName)
+			binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}
+			Eventually(func() error {
+				return adminClient.Get(testCtx, client.ObjectKey{Name: vapName}, binding)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(Succeed(),
+				"ValidatingAdmissionPolicyBinding %q should be created by the operator", vapName)
+			Expect(vap.Spec.MatchConstraints).NotTo(BeNil())
+			Expect(vap.Spec.MatchConstraints.ResourceRules).NotTo(BeEmpty())
+			Expect(vap.Spec.MatchConstraints.ResourceRules[0].Operations).To(ContainElement(admissionregistrationv1.Update))
+			Expect(vap.Spec.MatchConstraints.ResourceRules[0].Operations).NotTo(ContainElement(admissionregistrationv1.Delete))
+			Expect(vap.Spec.MatchConstraints.ResourceRules[0].Operations).NotTo(ContainElement(admissionregistrationv1.Create))
+			Expect(binding.Spec.ValidationActions).To(ContainElement(admissionregistrationv1.Deny))
+		})
+
+		npFixture := func(namespace, name string, managed bool) *networkingv1.NetworkPolicy {
+			np := &networkingv1.NetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: namespace,
+				},
+				Spec: networkingv1.NetworkPolicySpec{
+					PodSelector: metav1.LabelSelector{},
+					PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+				},
+			}
+			if managed {
+				np.Labels = map[string]string{"must-gather.openshift.io/managed-by": "must-gather-operator"}
+			}
+			return np
+		}
+
+		ginkgo.It("should reject updates to the operator-created must-gather-default and leave unlabeled and other-name objects alone", func() {
+			ginkgo.By("Using the operator-created must-gather-default from earlier Jobs")
+			managed := &networkingv1.NetworkPolicy{}
+			Eventually(func() error {
+				return adminClient.Get(testCtx, client.ObjectKey{Namespace: ns.Name, Name: "must-gather-default"}, managed)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(Succeed(),
+				"must-gather-default should already exist in the suite namespace")
+			Expect(managed.Labels).To(HaveKeyWithValue("must-gather.openshift.io/managed-by", "must-gather-operator"))
+			originalSpec := managed.Spec.DeepCopy()
+
+			ginkgo.By("UPDATE of the operator-created baseline must be denied")
+			managed.Spec.Egress = []networkingv1.NetworkPolicyEgressRule{{}}
+			err := adminClient.Update(testCtx, managed)
+			Expect(err).To(HaveOccurred(), "VAP should reject UPDATE of managed must-gather-default")
+			Expect(apierrors.IsForbidden(err) || apierrors.IsInvalid(err)).To(BeTrue(),
+				"expected Forbidden or Invalid from VAP denial, got: %v", err)
+			Expect(err.Error()).To(ContainSubstring("must-gather-default"))
+
+			Expect(adminClient.Get(testCtx, client.ObjectKey{Namespace: ns.Name, Name: "must-gather-default"}, managed)).To(Succeed())
+			Expect(managed.Spec).To(Equal(*originalSpec), "operator-created baseline spec must be unchanged")
+
+			ginkgo.By("UPDATE of a differently named NetworkPolicy with the managed-by label must be allowed")
+			other := npFixture(ns.Name, "other-network-policy", true)
+			Expect(adminClient.Create(testCtx, other)).To(Succeed())
+			other.Spec.Egress = []networkingv1.NetworkPolicyEgressRule{{}}
+			Expect(adminClient.Update(testCtx, other)).To(Succeed())
+			Expect(adminClient.Delete(testCtx, other)).To(Succeed())
+
+			ginkgo.By("UPDATE of unlabeled must-gather-default in a throwaway namespace must be allowed")
+			testNs, err := loader.CreateTestNS("mg-vap-np", false)
+			Expect(err).NotTo(HaveOccurred())
+			defer func() {
+				_ = adminClient.Delete(testCtx, testNs)
+			}()
+			unmanaged := npFixture(testNs.Name, "must-gather-default", false)
+			Expect(adminClient.Create(testCtx, unmanaged)).To(Succeed())
+			unmanaged.Spec.Egress = []networkingv1.NetworkPolicyEgressRule{{}}
+			Expect(adminClient.Update(testCtx, unmanaged)).To(Succeed())
+		})
 	})
 
 	ginkgo.Context("Directory Naming Convention Tests", func() {
