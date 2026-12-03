@@ -2,6 +2,7 @@ package mustgather
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/redhat-cop/operator-utils/pkg/util"
@@ -161,7 +162,7 @@ func TestEnsureVAP(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := newAdmissionPolicyReconciler(t, tt.objects)
-			err := r.ensureVAP(context.TODO(), r.GetClient(), r.GetClient(), logf.Log)
+			err := r.ensureVAP(context.TODO(), r.GetClient(), r.GetClient(), logf.Log, blockMustGatherRestrictedNamespacesPolicy())
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -233,11 +234,83 @@ func TestEnsureVAPBinding(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := newAdmissionPolicyReconciler(t, tt.objects)
-			err := r.ensureVAPBinding(context.TODO(), r.GetClient(), r.GetClient(), logf.Log)
+			err := r.ensureVAPBinding(context.TODO(), r.GetClient(), r.GetClient(), logf.Log, blockMustGatherRestrictedNamespacesPolicyBinding())
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			tt.postCheck(t, r.GetClient())
 		})
+	}
+}
+
+func TestProtectManagedBaselineNetworkPolicy(t *testing.T) {
+	vap := protectManagedBaselineNetworkPolicy()
+	if vap.Name != protectManagedBaselineNetworkPolicyName {
+		t.Fatalf("expected policy name %q, got %q", protectManagedBaselineNetworkPolicyName, vap.Name)
+	}
+	if vap.Spec.FailurePolicy == nil || *vap.Spec.FailurePolicy != admissionregistrationv1.Fail {
+		t.Fatal("expected failurePolicy to be Fail")
+	}
+	if vap.Spec.MatchConstraints == nil || len(vap.Spec.MatchConstraints.ResourceRules) != 1 {
+		t.Fatal("expected one resourceRule")
+	}
+	rule := vap.Spec.MatchConstraints.ResourceRules[0]
+	if len(rule.ResourceNames) != 1 || rule.ResourceNames[0] != baselineNetworkPolicyName {
+		t.Fatalf("expected resourceNames [%q], got %v", baselineNetworkPolicyName, rule.ResourceNames)
+	}
+	if len(rule.Operations) != 1 || rule.Operations[0] != admissionregistrationv1.Update {
+		t.Fatalf("expected single UPDATE operation, got %v", rule.Operations)
+	}
+	if len(rule.APIGroups) != 1 || rule.APIGroups[0] != "networking.k8s.io" {
+		t.Fatalf("expected apiGroup networking.k8s.io, got %v", rule.APIGroups)
+	}
+	if len(rule.APIVersions) != 1 || rule.APIVersions[0] != "v1" {
+		t.Fatalf("expected apiVersion v1, got %v", rule.APIVersions)
+	}
+	if len(rule.Resources) != 1 || rule.Resources[0] != "networkpolicies" {
+		t.Fatalf("expected resource networkpolicies, got %v", rule.Resources)
+	}
+	if len(vap.Spec.Validations) != 1 {
+		t.Fatalf("expected 1 validation, got %d", len(vap.Spec.Validations))
+	}
+	expr := vap.Spec.Validations[0].Expression
+	if !strings.Contains(expr, "oldObject.metadata.labels") {
+		t.Fatalf("expression must use oldObject labels, got %q", expr)
+	}
+	if !strings.Contains(expr, networkPolicyManagedBy) || !strings.Contains(expr, networkPolicyManager) {
+		t.Fatalf("expression %q should mention %q and %q", expr, networkPolicyManagedBy, networkPolicyManager)
+	}
+
+	binding := protectManagedBaselineNetworkPolicyBinding()
+	if binding.Name != protectManagedBaselineNetworkPolicyName {
+		t.Fatalf("expected binding name %q, got %q", protectManagedBaselineNetworkPolicyName, binding.Name)
+	}
+	if binding.Spec.PolicyName != protectManagedBaselineNetworkPolicyName {
+		t.Fatalf("expected policyName %q, got %q", protectManagedBaselineNetworkPolicyName, binding.Spec.PolicyName)
+	}
+	if len(binding.Spec.ValidationActions) != 1 || binding.Spec.ValidationActions[0] != admissionregistrationv1.Deny {
+		t.Fatalf("expected Deny, got %v", binding.Spec.ValidationActions)
+	}
+}
+
+func TestEnsureAdmissionPolicyCreatesBoth(t *testing.T) {
+	r := newAdmissionPolicyReconciler(t, nil)
+	if err := r.ensureAdmissionPolicy(context.TODO(), r.GetClient(), r.GetClient()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, name := range []string{blockMustGatherRestrictedNamespacesPolicyName, protectManagedBaselineNetworkPolicyName} {
+		if err := r.GetClient().Get(context.TODO(), client.ObjectKey{Name: name}, &admissionregistrationv1.ValidatingAdmissionPolicy{}); err != nil {
+			t.Fatalf("expected VAP %q: %v", name, err)
+		}
+		if err := r.GetClient().Get(context.TODO(), client.ObjectKey{Name: name}, &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}); err != nil {
+			t.Fatalf("expected binding %q: %v", name, err)
+		}
+	}
+	restricted := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+	if err := r.GetClient().Get(context.TODO(), client.ObjectKey{Name: blockMustGatherRestrictedNamespacesPolicyName}, restricted); err != nil {
+		t.Fatal(err)
+	}
+	if len(restricted.Spec.Validations) != 6 {
+		t.Fatalf("restricted-namespaces VAP regressions: expected 6 validations, got %d", len(restricted.Spec.Validations))
 	}
 }
