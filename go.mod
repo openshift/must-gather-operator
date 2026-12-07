@@ -12,7 +12,7 @@ require (
 	github.com/operator-framework/operator-lib v0.19.0
 	github.com/pkg/sftp v1.13.13
 	github.com/prometheus/client_golang v1.25.0
-	github.com/redhat-cop/operator-utils v1.3.7
+	github.com/redhat-cop/operator-utils v1.3.8
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.62.0
