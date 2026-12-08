@@ -14,9 +14,6 @@ const (
 	// against CR-supplied hosts.
 	sftpValidationFailedUserMessage = "unable to connect to the SFTP server"
 
-	// ProtocolTCP represents the TCP protocol
-	ProtocolTCP = "tcp"
-
 	// ValidationSFTPCredentials represents the validation type for SFTP credentials
 	ValidationSFTPCredentials = "SFTP credentials"
 
@@ -29,7 +26,7 @@ const (
 	// DefaultMustGatherImageEnv represents the environment variable for the default must-gather image
 	DefaultMustGatherImageEnv = "DEFAULT_MUST_GATHER_IMAGE"
 
-	// Obfuscation env vars consumed by build/bin/upload.
+	// Obfuscation env vars consumed by the uploader.
 	obfuscateEnvEnabled = "obfuscate"
 	obfuscateEnvConfig  = "obfuscate_config"
 

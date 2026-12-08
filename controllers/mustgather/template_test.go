@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -482,6 +483,13 @@ func Test_getUploadContainer(t *testing.T) {
 			if container.Image != tt.operatorImage {
 				t.Fatalf("expected container image %v but got %v", tt.operatorImage, container.Image)
 			}
+			wantArgs := []string{uploadBinaryPath, "upload"}
+			if tt.mountCAConfigMap {
+				wantArgs = append(wantArgs, "--trusted-ca-bundle=/etc/pki/tls/certs/ca-bundle.crt")
+			}
+			if !reflect.DeepEqual(container.Args, wantArgs) {
+				t.Fatalf("expected native uploader arguments %q, got %q", wantArgs, container.Args)
+			}
 
 			if tt.mountCAConfigMap {
 				mountedCAExists := false
@@ -658,6 +666,9 @@ func Test_getJobTemplate_ProxyAuditTimeout(t *testing.T) {
 			t.Setenv("HTTP_PROXY", tt.httpProxy)
 			t.Setenv("HTTPS_PROXY", tt.httpsProxy)
 			t.Setenv("NO_PROXY", tt.noProxy)
+			t.Setenv("http_proxy", "")
+			t.Setenv("https_proxy", "")
+			t.Setenv("no_proxy", "")
 
 			mg := mustgatherv1.MustGather{
 				ObjectMeta: metav1.ObjectMeta{Name: "mg", Namespace: "ns"},
@@ -960,9 +971,8 @@ func Test_getJobTemplate_ObfuscateSourceSkipsGather(t *testing.T) {
 	}
 
 	// Upload command should be direct (no gather polling)
-	uploadCmd := upload.Command[2]
-	if !strings.Contains(uploadCmd, uploadCommandDirect) {
-		t.Fatalf("expected direct upload command for source mode, got %q", uploadCmd)
+	if !reflect.DeepEqual(upload.Command, []string{uploadBinaryPath}) || !reflect.DeepEqual(upload.Args, []string{"upload"}) {
+		t.Fatalf("expected direct native upload for source mode, got command %q and args %q", upload.Command, upload.Args)
 	}
 
 	// No init containers needed (source PVC is read-only, upload goes to emptyDir)
@@ -1197,6 +1207,48 @@ func Test_outputSubPath(t *testing.T) {
 	}
 }
 
+func TestJobUsesSameSubPathForSharedPVC(t *testing.T) {
+	for _, tc := range []struct{ name, base, want string }{
+		{"unset content", "", "run"},
+		{"whitespace only", "   ", "run"},
+		{"slash", "/", "run"},
+		{"double slash", "//", "run"},
+		{"whitespace and separators", " \t// ", "run"},
+		{"normal path", " collections/base/ ", "collections/base/run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mg := createMustGatherObjectWithUploadTarget()
+			mg.Spec.Obfuscate = &mustgatherv1.ObfuscateConfig{Enabled: ptr.To(true)}
+			mg.Spec.Storage = &mustgatherv1.Storage{
+				Type: mustgatherv1.StorageTypePersistentVolume,
+				PersistentVolume: mustgatherv1.PersistentVolumeConfig{
+					Claim:   mustgatherv1.PersistentVolumeClaimReference{Name: "gather-pvc"},
+					SubPath: ptr.To(tc.base),
+				},
+			}
+			job := getJobTemplate("gather", "operator", *mg, "", "run")
+			gather := findGatherContainerInJob(t, job)
+			upload := findUploadContainerInJob(t, job)
+			for _, tt := range []struct {
+				container v1.Container
+				mountPath string
+			}{
+				{gather, volumeMountPath},
+				{upload, volumeMountPath},
+				{upload, volumeUploadMountPath},
+			} {
+				want := v1.VolumeMount{Name: outputVolumeName, MountPath: tt.mountPath, SubPath: tc.want}
+				if !slices.ContainsFunc(tt.container.VolumeMounts, func(mount v1.VolumeMount) bool {
+					return mount.Name == want.Name && mount.MountPath == want.MountPath &&
+						mount.SubPath == want.SubPath && mount.SubPathExpr == "" && !mount.ReadOnly
+				}) {
+					t.Errorf("%s mounts %+v, expected writable shared mount %+v", tt.container.Name, tt.container.VolumeMounts, want)
+				}
+			}
+		})
+	}
+}
+
 // helper to find gather container in a job
 func findGatherContainerInJob(t *testing.T, job *batchv1.Job) v1.Container {
 	t.Helper()
@@ -1325,9 +1377,12 @@ func Test_uploadCommand_gatherGateModes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			job := getJobTemplate("img", "operator-image", tt.mg, "", "must-gather.local.test.20240101T120000Z.000001")
 			upload := findUploadContainerInJob(t, job)
-			uploadCmd := upload.Command[2]
-
 			if tt.expectGate {
+				if !reflect.DeepEqual(upload.Command, []string{"/bin/bash", "-c", uploadCommand, "--"}) ||
+					!reflect.DeepEqual(upload.Args, []string{uploadBinaryPath, "upload"}) {
+					t.Fatalf("expected gated native upload, got command %q and args %q", upload.Command, upload.Args)
+				}
+				uploadCmd := upload.Command[2]
 				if !strings.Contains(uploadCmd, gatherCompletionMarkerPath) {
 					t.Fatalf("upload command must check for gather completion marker at %s, got:\n%s", gatherCompletionMarkerPath, uploadCmd)
 				}
@@ -1351,22 +1406,16 @@ func Test_uploadCommand_gatherGateModes(t *testing.T) {
 						t.Fatal("upload command must exit 1 when gather success marker is missing")
 					}
 					markerCheckIdx := strings.Index(uploadCmd, gatherSuccessMarkerPath)
-					uploadCallIdx := strings.Index(uploadCmd, "/usr/local/bin/upload")
-					if markerCheckIdx > uploadCallIdx {
-						t.Fatal("marker check must occur before the upload script call")
+					uploadCallIdx := strings.Index(uploadCmd, `exec "$@"`)
+					if uploadCallIdx < markerCheckIdx {
+						t.Fatal("marker check must occur before the native upload call")
 					}
 				}
 				return
 			}
 
-			if strings.Contains(uploadCmd, gatherSuccessMarkerPath) {
-				t.Fatal("source mode must not check for gather success marker (no gather container)")
-			}
-			if strings.Contains(uploadCmd, gatherCompletionMarkerPath) {
-				t.Fatal("source mode must not check for gather completion marker (no gather container)")
-			}
-			if !strings.Contains(uploadCmd, uploadCommandDirect) {
-				t.Fatal("source mode must use direct upload command")
+			if !reflect.DeepEqual(upload.Command, []string{uploadBinaryPath}) || !reflect.DeepEqual(upload.Args, []string{"upload"}) {
+				t.Fatalf("expected direct native upload, got command %q and args %q", upload.Command, upload.Args)
 			}
 		})
 	}
@@ -1527,17 +1576,19 @@ func TestUploadCommandExecutesOnlyAfterWaitAndGatherSuccess(t *testing.T) {
 		name             string
 		completionMarker bool
 		successMarker    bool
+		uploadExit       int
 		wantExit         int
 		wantUpload       bool
 	}{
 		{name: "gather_succeeded", completionMarker: true, successMarker: true, wantExit: 0, wantUpload: true},
 		{name: "gather_failed", completionMarker: true, successMarker: false, wantExit: 1, wantUpload: false},
+		{name: "upload_failure_propagates", completionMarker: true, successMarker: true, uploadExit: 23, wantExit: 23, wantUpload: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			upload := filepath.Join(dir, "upload")
 			called := filepath.Join(dir, "upload-called")
-			writeExecutableFixture(t, upload, "#!/bin/bash\nprintf called > "+strconv.Quote(called)+"\n")
+			writeExecutableFixture(t, upload, "#!/bin/bash\n[[ \"$1\" = upload && \"$2\" = --trusted-ca-bundle=/fixture/bundle.crt ]] || exit 7\nprintf called > "+strconv.Quote(called)+"\nexit "+strconv.Itoa(tt.uploadExit)+"\n")
 			completionMarker := filepath.Join(dir, ".gather-complete")
 			if tt.completionMarker {
 				if err := os.WriteFile(completionMarker, nil, 0o600); err != nil {
@@ -1551,11 +1602,10 @@ func TestUploadCommandExecutesOnlyAfterWaitAndGatherSuccess(t *testing.T) {
 				}
 			}
 			pidFile := filepath.Join(dir, ".gather.pid")
-			script := strings.ReplaceAll(uploadCommand, "/usr/local/bin/upload", upload)
-			script = strings.ReplaceAll(script, gatherCompletionMarkerPath, completionMarker)
+			script := strings.ReplaceAll(uploadCommand, gatherCompletionMarkerPath, completionMarker)
 			script = strings.ReplaceAll(script, gatherPidPath, pidFile)
 			script = strings.ReplaceAll(script, gatherSuccessMarkerPath, successMarker)
-			gotCode, output := runShellForTest(t, exec.Command("bash", "-c", script)) //nolint:gosec // generated script and temporary fixtures
+			gotCode, output := runShellForTest(t, exec.Command("bash", "-c", script, "--", upload, "upload", "--trusted-ca-bundle=/fixture/bundle.crt")) //nolint:gosec // generated script and temporary fixtures
 			if gotCode != tt.wantExit {
 				t.Fatalf("upload gate exit code = %d, want %d: %s", gotCode, tt.wantExit, output)
 			}
@@ -1586,8 +1636,7 @@ func TestUploadCommandHardKillRequiresSeenLivePID(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		script := strings.ReplaceAll(uploadCommand, "/usr/local/bin/upload", upload)
-		script = strings.ReplaceAll(script, gatherCompletionMarkerPath, completionMarker)
+		script := strings.ReplaceAll(uploadCommand, gatherCompletionMarkerPath, completionMarker)
 		script = strings.ReplaceAll(script, gatherPidPath, pidFile)
 		script = strings.ReplaceAll(script, gatherSuccessMarkerPath, successMarker)
 		script = strings.ReplaceAll(script, "sleep 5", "sleep 0")
@@ -1597,7 +1646,7 @@ func TestUploadCommandHardKillRequiresSeenLivePID(t *testing.T) {
 			output string
 		}, 1)
 		go func() {
-			code, output := runShellForTest(t, exec.Command("bash", "-c", script)) //nolint:gosec // generated script and temporary fixtures
+			code, output := runShellForTest(t, exec.Command("bash", "-c", script, "--", upload, "upload")) //nolint:gosec // generated script and temporary fixtures
 			done <- struct {
 				code   int
 				output string
@@ -1637,8 +1686,7 @@ func TestUploadCommandHardKillRequiresSeenLivePID(t *testing.T) {
 
 		// Bound the wait: after a few loops with a never-live PID, create the
 		// completion marker so the script can exit. It must not take the PID-gone branch.
-		script := strings.ReplaceAll(uploadCommand, "/usr/local/bin/upload", upload)
-		script = strings.ReplaceAll(script, gatherCompletionMarkerPath, completionMarker)
+		script := strings.ReplaceAll(uploadCommand, gatherCompletionMarkerPath, completionMarker)
 		script = strings.ReplaceAll(script, gatherPidPath, pidFile)
 		script = strings.ReplaceAll(script, gatherSuccessMarkerPath, successMarker)
 		script = strings.ReplaceAll(script, "sleep 5", "sleep 0")
@@ -1652,7 +1700,7 @@ func TestUploadCommandHardKillRequiresSeenLivePID(t *testing.T) {
 			),
 		)
 
-		gotCode, output := runShellForTest(t, exec.Command("bash", "-c", bounded)) //nolint:gosec // generated script and temporary fixtures
+		gotCode, output := runShellForTest(t, exec.Command("bash", "-c", bounded, "--", upload, "upload")) //nolint:gosec // generated script and temporary fixtures
 		if gotCode != 1 {
 			t.Fatalf("upload gate exit code = %d, want 1 (no success marker): %s", gotCode, output)
 		}

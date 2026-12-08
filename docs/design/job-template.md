@@ -8,7 +8,7 @@
 
 - Gather image is `DEFAULT_MUST_GATHER_IMAGE` or an ImageStreamTag resolved from `spec.imageStreamRef`.
 - Upload/obfuscate container image is `OPERATOR_IMAGE` whenever that container is added.
-- Shared volumes exist before either container runs: `must-gather-output` (emptyDir or PVC) at `/must-gather`, and `must-gather-upload` (emptyDir) when upload or obfuscation is in play.
+- Gather and upload share `must-gather-output` at `/must-gather`. The upload container stages at `/must-gather-upload` on an emptyDir or the same output PVC and static `SubPath` for gathered PVC obfuscation. Source-PVC input is mounted read-only with separate emptyDir staging.
 - The Pod ServiceAccount is the CR's `serviceAccountName` (cluster read for gather). SFTP credentials enter only as env `SecretKeyRef`.
 
 ## Invariants
@@ -20,7 +20,8 @@
   1. The gather wrapper writes its PID as the **first** statement (`echo $$ > /must-gather/.gather.pid`), overwriting any stale PVC PID. The upload shell polls `/proc/$pid` and honors PID-gone only after it has observed that PID alive at least once (`seen_live=1`), covering hard kills (OOMKilled, SIGKILL) that never run the EXIT trap without false-breaking when the upload container has just joined the shared PID namespace.
   2. The gather script's EXIT trap writes a completion marker (`/must-gather/.gather-complete`) on any graceful exit (success, failure, or `timeout` 124/137), after suffixes such as obfuscation `chown` have finished.
 
-  Either signal unblocks the upload wait loop. There is no wait deadline (gather and upload may run for hours). The upload shell then requires the success marker (`/must-gather/.gather-success`) before invoking `/usr/local/bin/upload`. Obfuscate-source Jobs have no gather container and use `uploadCommandDirect`.
+  Either signal unblocks the upload wait loop. There is no wait deadline (gather and upload may run for hours). The upload shell requires the success marker (`/must-gather/.gather-success`), then uses `exec` to hand off to `/usr/local/bin/must-gather-operator upload` so signals and exit status reach the native command. Obfuscate-source Jobs invoke that command directly.
+- An SFTP Job with configured CA trust passes `--trusted-ca-bundle=/etc/pki/tls/certs/ca-bundle.crt` from the mounted read-only ConfigMap. The Job passes the uploader command and option as separate arguments.
 - The Pod always sets `ShareProcessNamespace: true` so the upload container can see `/proc/$pid` of the gather wrapper.
 - Job `restartPolicy` is `Never` and `backoffLimit` is `3`. The controller treats `Status.Failed > backoffLimit` as terminal. Changing one without the other breaks failure detection.
 - Timeout is enforced in the gather command (`timeout …`) rather than `ActiveDeadlineSeconds`.

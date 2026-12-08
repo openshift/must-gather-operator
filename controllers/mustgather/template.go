@@ -3,6 +3,7 @@ package mustgather
 import (
 	"fmt"
 	"math"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -14,8 +15,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
+	"github.com/openshift/must-gather-operator/pkg/sftptransport"
 
-	"github.com/operator-framework/operator-lib/proxy"
 	"k8s.io/utils/ptr"
 )
 
@@ -27,6 +28,8 @@ const (
 	volumeMountPath       = "/must-gather"
 	volumeUploadMountPath = "/must-gather-upload"
 	trustedCAMountPath    = "/etc/pki/tls/certs"
+	trustedCABundleKey    = "ca-bundle.crt"
+	trustedCABundlePath   = trustedCAMountPath + "/" + trustedCABundleKey
 
 	gatherCommandBinaryAudit   = "gather_audit_logs"
 	gatherCommandBinaryNoAudit = "gather"
@@ -57,14 +60,10 @@ const (
 	//    (covers OOMKilled/SIGKILL that skip the trap; seen_live avoids a false
 	//    PID-gone break when the upload container has just joined the shared PID ns)
 	// Then gates on the success marker before running upload.
-	uploadCommand = "echo \"Waiting for gather to complete...\"\nseen_live=0\nwhile true; do\n  if [ -f " + gatherCompletionMarkerPath + " ]; then break; fi\n  if [ -f " + gatherPidPath + " ]; then\n    pid=$(cat " + gatherPidPath + ")\n    if [ -n \"$pid\" ]; then\n      if [ -d \"/proc/$pid\" ]; then\n        seen_live=1\n      elif [ \"$seen_live\" -eq 1 ]; then\n        echo \"gather process (pid=$pid) exited without completion marker\"\n        break\n      fi\n    fi\n  fi\n  sleep 5\ndone\nif [ ! -f " + gatherSuccessMarkerPath + " ]; then\n  echo \"Error: gather did not complete successfully. Skipping upload.\"\n  exit 1\nfi\n/usr/local/bin/upload"
+	uploadCommand = "echo \"Waiting for gather to complete...\"\nseen_live=0\nwhile true; do\n  if [ -f " + gatherCompletionMarkerPath + " ]; then break; fi\n  if [ -f " + gatherPidPath + " ]; then\n    pid=$(cat " + gatherPidPath + ")\n    if [ -n \"$pid\" ]; then\n      if [ -d \"/proc/$pid\" ]; then\n        seen_live=1\n      elif [ \"$seen_live\" -eq 1 ]; then\n        echo \"gather process (pid=$pid) exited without completion marker\"\n        break\n      fi\n    fi\n  fi\n  sleep 5\ndone\nif [ ! -f " + gatherSuccessMarkerPath + " ]; then\n  echo \"Error: gather did not complete successfully. Skipping upload.\"\n  exit 1\nfi\nexec \"$@\""
 
 	gatherSuccessMarkerSuffix = "rc=$?; if [ $rc -eq 0 ]; then touch " + gatherSuccessMarkerPath + "; else rm -f " + gatherSuccessMarkerPath + "; fi; exit $rc"
-	uploadCommandDirect       = "/usr/local/bin/upload"
-
-	// SSH directory and known hosts file
-	sshDir         = "/tmp/must-gather-operator/.ssh"
-	knownHostsFile = "/tmp/must-gather-operator/.ssh/known_hosts"
+	uploadBinaryPath          = "/usr/local/bin/must-gather-operator"
 )
 
 func derefString(s *string) string {
@@ -141,22 +140,6 @@ func getJobTemplate(image string, operatorImage string, mustGather mustgatherv1.
 		mustGather.Spec.Obfuscate,
 	)
 
-	var httpProxy, httpsProxy, noProxy string
-
-	// Use operator's environment proxy variables
-	envVars := proxy.ReadProxyVarsFromEnv()
-	// the below loop should implicitly handle len(envVars) > 0
-	for _, envVar := range envVars {
-		switch envVar.Name {
-		case "HTTP_PROXY":
-			httpProxy = envVar.Value
-		case "HTTPS_PROXY":
-			httpsProxy = envVar.Value
-		case "NO_PROXY":
-			noProxy = envVar.Value
-		}
-	}
-
 	var audit bool
 	if mustGather.Spec.GatherSpec != nil && mustGather.Spec.GatherSpec.Audit != nil {
 		audit = *mustGather.Spec.GatherSpec.Audit
@@ -193,14 +176,15 @@ func getJobTemplate(image string, operatorImage string, mustGather mustgatherv1.
 	}
 
 	if shouldAddUploadContainer(mustGather) {
+		proxy := sftptransport.ProxySettingsFromEnv(os.Getenv)
 		job.Spec.Template.Spec.Containers = append(
 			job.Spec.Template.Spec.Containers,
 			getUploadContainer(
 				operatorImage,
 				mustGather.Spec.Storage,
-				httpProxy,
-				httpsProxy,
-				noProxy,
+				proxy.HTTP,
+				proxy.HTTPS,
+				proxy.NoProxy,
 				trustedCAConfigMapName != "",
 				getSftpSpec(mustGather),
 				mustGather.Spec.Obfuscate,
@@ -408,20 +392,21 @@ func getUploadContainer(
 	obfuscate *mustgatherv1.ObfuscateConfig,
 	directoryName string,
 ) corev1.Container {
-	uploadCmd := uploadCommand
-	if hasObfuscateSource(obfuscate) {
-		uploadCmd = uploadCommandDirect
+	sourcePVC := hasObfuscateSource(obfuscate)
+	argv := []string{uploadBinaryPath, "upload"}
+	if sftp != nil && shouldMountTrustedCAConfigMap {
+		argv = append(argv, "--trusted-ca-bundle="+trustedCABundlePath)
 	}
-
-	// Create the modified upload command that includes SSH setup
-	uploadCommandWithSSH := fmt.Sprintf("mkdir -p %s; touch %s; chmod 700 %s; chmod 600 %s; %s",
-		sshDir, knownHostsFile, sshDir, knownHostsFile, uploadCmd)
+	command, args := argv[:1], argv[1:]
+	if !sourcePVC {
+		command, args = []string{"/bin/bash", "-c", uploadCommand, "--"}, argv
+	}
 
 	outputMount := corev1.VolumeMount{
 		MountPath: volumeMountPath,
 		Name:      outputVolumeName,
 	}
-	if hasObfuscateSource(obfuscate) {
+	if sourcePVC {
 		outputMount.ReadOnly = true
 		if subPath := strings.Trim(derefString(obfuscate.Source.SubPath), "/"); subPath != "" {
 			outputMount.SubPath = subPath
@@ -439,16 +424,14 @@ func getUploadContainer(
 	}
 	// Source mode: upload mount stays on emptyDir. Obfuscation reads from
 	// the source PVC (read-only) and writes cleaned output to emptyDir.
-	// The upload script then tars and uploads from emptyDir.
-	if isObfuscateEnabled(obfuscate) && !hasObfuscateSource(obfuscate) &&
+	// The uploader archives and transfers the cleaned output from emptyDir.
+	if isObfuscateEnabled(obfuscate) && !sourcePVC &&
 		storage != nil && storage.Type == mustgatherv1.StorageTypePersistentVolume {
 		// Gather mode with PVC: reuse the output volume (already PVC-backed)
 		// for the upload mount instead of creating a duplicate PVC Volume,
 		// which causes CSI multi-attach failures.
 		uploadMount.Name = outputVolumeName
-		base := strings.TrimSpace(derefString(storage.PersistentVolume.SubPath))
-		base = strings.Trim(base, "/")
-		uploadMount.SubPath = path.Join(base, directoryName)
+		uploadMount.SubPath = outputMount.SubPath
 	}
 
 	volumeMounts := []corev1.VolumeMount{outputMount, uploadMount}
@@ -535,11 +518,8 @@ func getUploadContainer(
 	})
 
 	container := corev1.Container{
-		Command: []string{
-			"/bin/bash",
-			"-c",
-			uploadCommandWithSSH,
-		},
+		Command:      command,
+		Args:         args,
 		Image:        operatorImage,
 		Name:         uploadContainerName,
 		VolumeMounts: volumeMounts,
