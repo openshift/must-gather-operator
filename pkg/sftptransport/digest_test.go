@@ -1,7 +1,6 @@
 package sftptransport
 
 import (
-	"crypto/fips140"
 	"encoding/base64"
 	"net/url"
 	"strings"
@@ -50,7 +49,7 @@ func TestLegacyDigestCryptoPolicy(t *testing.T) {
 		challenge := `Digest realm="test", nonce="n"` + algorithm
 		user := url.UserPassword("test-user", "fixture-password")
 		auth, err := proxyAuthorization([]string{`Basic realm="test"`, challenge}, user, "sftp.example.test:22")
-		if fipsBuild || fips140.Enabled() {
+		if fipsBuild || fipsPolicyActive() {
 			if err == nil || auth != "" || !strings.Contains(err.Error(), "no permitted Digest") {
 				t.Fatalf("FIPS must refuse legacy Digest even when Basic is offered: %v", err)
 			}

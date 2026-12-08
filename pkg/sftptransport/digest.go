@@ -1,7 +1,6 @@
 package sftptransport
 
 import (
-	"crypto/fips140"
 	"crypto/md5" // #nosec G501 -- Required for legacy Digest outside FIPS builds and runtime modes.
 	"crypto/rand"
 	"crypto/sha256"
@@ -148,7 +147,7 @@ func selectDigest(challenge authChallenge) digestChallenge {
 	var strength int
 	switch base {
 	case "MD5":
-		if fipsBuild || fips140.Enabled() {
+		if fipsBuild || fipsPolicyActive() {
 			return digestChallenge{}
 		}
 		newHash, strength = md5.New, 1 // #nosec G401 -- Only negotiated under the non-FIPS policy above.

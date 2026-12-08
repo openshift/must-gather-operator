@@ -2,6 +2,7 @@ package mustgather
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/pem"
 	"errors"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	configv1 "github.com/openshift/api/config/v1"
 	imagev1 "github.com/openshift/api/image/v1"
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
@@ -1923,6 +1925,73 @@ func generateFakeClient(objs ...runtime.Object) (client.Client, *runtime.Scheme)
 	s.AddKnownTypes(mustgatherv1.GroupVersion, &mustgatherv1.MustGather{})
 	cl := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(objs...).WithStatusSubresource(&mustgatherv1.MustGather{}).Build()
 	return cl, s
+}
+
+func TestReconcileJobCreateFailureKeepsProxyCredentialsPrivate(t *testing.T) {
+	proxyPassword := rand.Text()
+	proxyURL := "http://fixture-user:" + proxyPassword + "@proxy.example.test:3128"
+	t.Setenv("OPERATOR_IMAGE", "test-operator-image")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", proxyURL)
+	originalDial := sftpDialFunc
+	t.Cleanup(func() { sftpDialFunc = originalDial })
+	sftpDialFunc = func(context.Context, sftptransport.Config) error { return nil }
+
+	instance := createMustGatherObjectWithUploadTarget()
+	instance.UID = "fixture-mustgather"
+	instance.Finalizers = []string{mustGatherFinalizer}
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: instance.Spec.ServiceAccountName, Namespace: instance.Namespace},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: instance.Spec.UploadTarget.SFTP.CaseManagementAccountSecretRef.Name, Namespace: instance.Namespace},
+		Data:       map[string][]byte{"username": []byte("fixture"), "password": []byte("fixture-sftp-password")},
+	}
+	cl, s := generateFakeClient(instance, sa, secret)
+	var logs strings.Builder
+	logger := funcr.New(func(_, line string) { logs.WriteString(line + "\n") }, funcr.Options{})
+	originalLogger := log
+	t.Cleanup(func() { log = originalLogger })
+	log = logger
+	recorder := record.NewFakeRecorder(4)
+	rejected := false
+	r := &MustGatherReconciler{
+		ReconcilerBase: util.NewReconcilerBase(interceptClient{Client: cl, onCreate: func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
+			job, ok := obj.(*batchv1.Job)
+			if !ok {
+				return nil
+			}
+			rejected = true
+			if !metav1.IsControlledBy(job, instance) || job.Namespace != instance.Namespace {
+				t.Fatalf("Job lost its owner or namespace")
+			}
+			upload := findUploadContainerInJob(t, job)
+			want := corev1.EnvVar{Name: "https_proxy", Value: proxyURL}
+			if !slices.ContainsFunc(upload.Env, func(env corev1.EnvVar) bool { return env.Name == want.Name && env.Value == want.Value }) {
+				t.Fatal("expected authenticated proxy in the upload Job")
+			}
+			return apierrors.NewBadRequest("admission rejected an environment value: " + proxyURL)
+		}}, s, &rest.Config{}, recorder, nil),
+		DefaultMustGatherImage: "test-must-gather-image",
+	}
+	ctx := logf.IntoContext(t.Context(), logger)
+	key := client.ObjectKeyFromObject(instance)
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	if !rejected || err == nil || err.Error() != "unable to create must-gather Job" {
+		t.Fatal("Reconcile did not report a sanitized Job creation failure")
+	}
+	event := ""
+	select {
+	case event = <-recorder.Events:
+	default:
+		t.Fatal("expected a Job creation error event")
+	}
+	if !strings.Contains(logs.String(), "Job creation failed") || !strings.Contains(event, "unable to create must-gather Job") {
+		t.Fatal("missing Job creation diagnostic")
+	}
+	if strings.Contains(logs.String(), proxyPassword) || strings.Contains(event, proxyPassword) {
+		t.Fatal("a Job diagnostic disclosed proxy credentials")
+	}
 }
 
 // TestSFTPCredentialValidation tests the credential validation logic added in the controller

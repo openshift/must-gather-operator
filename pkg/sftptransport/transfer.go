@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync"
 )
 
 const (
@@ -18,7 +19,7 @@ const (
 
 // Upload transfers a finalized archive with known positive size. It succeeds
 // only after all bytes are acknowledged and the remote file is closed. A
-// failed write closes the connection to interrupt outstanding writes.
+// transfer failure closes the connection to interrupt outstanding requests.
 // The caller owns src and decides whether to delete the local archive. Use
 // a local file reader, since cancellation cannot interrupt an arbitrary Read.
 func (s *Session) Upload(remotePath string, src io.Reader, size int64) error {
@@ -44,7 +45,12 @@ func upload(ctx context.Context, remotePath string, src io.Reader, size int64, o
 	if err != nil {
 		return phaseError(ctx, "open remote file", err)
 	}
+	abort = sync.OnceFunc(abort)
 	defer func() {
+		// A failed transfer cannot wait for the peer to acknowledge CLOSE.
+		if err != nil {
+			abort()
+		}
 		if closeErr := remote.Close(); closeErr != nil {
 			closeErr = phaseError(ctx, "close remote file", closeErr)
 			if err == nil {

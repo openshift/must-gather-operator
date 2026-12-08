@@ -30,6 +30,7 @@
 - In-place Secret refs avoid a cluster-wide copy of case-management credentials. The Job Pod reads the Secret from the CR namespace at schedule time.
 - The operator-SA guard exists because the operator SA is not a gather identity; using it would over-privilege collection and confuse RBAC reviews.
 - Cleanup in the completion reconcile (instead of a TTL controller) keeps one-shot semantics: when the Job is done, owned Pods and the Job go away unless the user asked to retain them.
+- Job creation failures log the Job identity and API status code. The Job payload and raw admission error can contain proxy credentials.
 - `ManageError` is not used for every transient Get failure: writing a condition and event on each retry churns the API server. Transient errors requeue; validation failures are terminal.
 
 ## Trade-offs

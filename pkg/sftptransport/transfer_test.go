@@ -108,6 +108,47 @@ func TestUploadCancellation(t *testing.T) {
 	}
 }
 
+func TestUploadAbortsBeforeClosingOnLocalFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		src  io.Reader
+		size int64
+		want string
+	}{
+		{"read failed", testReader(func([]byte) (int, error) { return 0, os.ErrPermission }), 4, "permission denied"},
+		{"no progress", testReader(func([]byte) (int, error) { return 0, nil }), 4, io.ErrNoProgress.Error()},
+		{"file shrank", strings.NewReader("data"), 5, io.ErrUnexpectedEOF.Error()},
+		{"file grew", strings.NewReader("data"), 3, "archive is larger than its finalized size"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			disconnected := make(chan struct{})
+			abort := sync.OnceFunc(func() { close(disconnected) })
+			defer abort()
+			remote := &testRemoteFile{close: func() error {
+				<-disconnected
+				return io.ErrClosedPipe
+			}}
+			done := make(chan error, 1)
+			go func() {
+				done <- upload(t.Context(), "case_run.tar.gz", tt.src, tt.size, func(string) (remoteFile, error) {
+					return remote, nil
+				}, abort)
+			}()
+
+			select {
+			case err := <-done:
+				want := "SFTP read archive: " + tt.want + "\nSFTP close remote file: "
+				if err == nil || !strings.HasPrefix(err.Error(), want) {
+					t.Fatalf("expected the read error first, followed by cleanup error, got %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("a pending close acknowledgment hid the local failure")
+			}
+		})
+	}
+}
+
 func TestUploadAbortsOnFailedWriteWithPendingAcknowledgment(t *testing.T) {
 	pending := make(chan struct{})
 	disconnected := make(chan struct{})

@@ -4,7 +4,6 @@ package sftptransport
 
 import (
 	"context"
-	"crypto/fips140"
 	"errors"
 	"fmt"
 	"io"
@@ -110,7 +109,7 @@ func sshConfig(cfg Config) *ssh.ClientConfig {
 		// Preserve the existing managed SFTP endpoint's host-key policy.
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // #nosec G106
 	}
-	if fipsBuild || fips140.Enabled() {
+	if fipsPolicyActive() {
 		// The vendored SSH defaults can negotiate X25519 and use GCM with
 		// caller-supplied nonces. Both fail in strict Go FIPS mode.
 		client.Config = ssh.Config{

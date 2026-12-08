@@ -12,12 +12,13 @@
 ## Invariants
 
 - The controller and uploader use the same Go SFTP transport. Both honor proxy exclusions, verified HTTPS CONNECT, and Basic or policy-permitted Digest authentication. Preflight reads configured trust from the effective ConfigMap. The uploader reads the mounted bundle with `--trusted-ca-bundle`. System roots apply when a bundle is unconfigured.
+- SFTP Jobs with configured trust wait for an injection-managed bundle to become available, including direct and `NO_PROXY` routes. Preflight and upload use the effective bundle in the MustGather namespace.
 - The configured target defaults to `sftp.access.redhat.com`. Both callers preserve the existing SSH host-key policy (`InsecureIgnoreHostKey`).
 - Preflight retries at most `MaxSFTPValidationRetries` (3) and only on deadline or network timeout. Cancellation stops preflight without a terminal status. Credentials stay out of command lines and logs, and CR failures retain their sanitized status.
 - The command invokes obfuscation as a child process and saves its output to the workspace and cleaned archive tree. Obfuscation-only with all SFTP credentials absent finishes locally.
 - The local tar.gz is finalized before upload. Every byte must be acknowledged and the remote file must close successfully before the command reports success and deletes the local archive. A transfer failure retains the finalized archive for the lifetime of the workspace.
 - Internal Red Hat users prefix the remote path with `${username}/`; external users do not.
-- Package-level function variables (`sftpDialFunc`, `netDialFunc`, …) are the test seams. Production code must go through them so unit tests can intercept I/O.
+- Controller tests replace `sftpDialFunc`. Transport tests use the internal connector’s dial and SSH handshake functions to exercise setup and cleanup.
 
 ## Rationale
 
@@ -25,6 +26,10 @@
 - Skipping host-key verification matches the managed endpoint's key rotation. Compensating controls: encrypted SSH, CEL-frozen host/secret *names*, and credential checks before Job create. Restore verification if Red Hat publishes a stable host key.
 - Sanitized status errors avoid leaking proxy URLs, usernames, or dial details into `oc get mustgather -o yaml`.
 - A shared connection policy keeps the proxy and trust rules consistent between preflight and upload. Separate local archive creation allows failures to be inspected while the workspace exists.
+
+## Upgrade guidance
+
+Older operator versions copied only ConfigMap `data` across namespaces. When the source stored the bundle in `binaryData`, an existing copy can lack `ca-bundle.crt`. For a static ConfigMap, inspect the effective ConfigMap named by `--trusted-ca-configmap` in the MustGather namespace. If its bundle is missing, have the cluster administrator add the verified PEM to `data.ca-bundle.crt` or `binaryData.ca-bundle.crt`. Submit a new MustGather if the previous request already completed with a failure. Injection-managed ConfigMaps get their bundle through CA injection.
 
 ## Trade-offs
 
