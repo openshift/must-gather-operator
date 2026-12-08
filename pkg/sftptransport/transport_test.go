@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -80,7 +81,7 @@ func fixtureConfig(address string) Config {
 	return Config{Target: address, Username: "fixture-user", Password: "fixture-password"}
 }
 
-func serveSSHFixture(t *testing.T, enableSFTP bool, files *fixtureFiles) (string, <-chan struct{}) {
+func serveSSHFixture(t *testing.T, enableSFTP bool, files *fixtureFiles, keyExchanges ...string) (string, <-chan struct{}) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -96,6 +97,7 @@ func serveSSHFixture(t *testing.T, enableSFTP bool, files *fixtureFiles) (string
 		}
 		return nil, nil
 	}}
+	conf.KeyExchanges = keyExchanges
 	conf.AddHostKey(signer)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -153,6 +155,49 @@ func waitForFixture(t *testing.T, done <-chan struct{}) {
 	}
 }
 
+func TestSFTPKeyExchangeOutsideFIPS(t *testing.T) {
+	if fipsPolicyActive() {
+		t.Skip("requires a non-FIPS runtime")
+	}
+	address, _ := serveSSHFixture(t, true, &fixtureFiles{}, ssh.KeyExchangeDH14SHA256)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	session, err := Connect(ctx, fixtureConfig(address))
+	if err != nil {
+		t.Fatalf("expected compatibility with group14 SHA-256: %v", err)
+	}
+	defer session.Close()
+}
+
+func TestSFTPKeyExchangeWithOpenSSLFIPSPolicy(t *testing.T) {
+	// Set the policy signal after startup so this exercises SSH negotiation
+	// independently of the toolchain and the host's OpenSSL configuration.
+	t.Setenv("GOLANG_FIPS", "1")
+	t.Run("reject group14 SHA-256", func(t *testing.T) {
+		address, _ := serveSSHFixture(t, true, &fixtureFiles{}, ssh.KeyExchangeDH14SHA256)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		session, err := Connect(ctx, fixtureConfig(address))
+		if err == nil {
+			_ = session.Close()
+			t.Fatal("expected the restricted SSH policy to reject group14 SHA-256")
+		}
+		if !strings.Contains(err.Error(), "SSH handshake") {
+			t.Fatalf("expected SSH handshake failure, got %v", err)
+		}
+	})
+	t.Run("accept ECDH P-256", func(t *testing.T) {
+		address, _ := serveSSHFixture(t, true, &fixtureFiles{}, ssh.KeyExchangeECDHP256)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		session, err := Connect(ctx, fixtureConfig(address))
+		if err != nil {
+			t.Fatalf("expected the restricted SSH policy to accept ECDH P-256: %v", err)
+		}
+		defer session.Close()
+	})
+}
+
 // fixtureFiles only grants write access. Closing the file consumes it
 // immediately so successful upload cannot depend on separate metadata calls.
 type fixtureFiles struct {
@@ -175,6 +220,9 @@ func (f *fixtureFiles) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	if f.openError {
 		return nil, os.ErrPermission
 	}
+	if f.flags.Trunc {
+		f.data = f.data[:0]
+	}
 	return f, nil
 }
 
@@ -186,6 +234,9 @@ func (f *fixtureFiles) WriteAt(p []byte, offset int64) (int, error) {
 	defer f.mu.Unlock()
 	if f.writeError && offset == 32*1024 {
 		return 0, errors.New("fixture private write error")
+	}
+	if end := int(offset) + len(p); end > len(f.data) {
+		f.data = slices.Grow(f.data, end-len(f.data))[:end]
 	}
 	return copy(f.data[int(offset):], p), nil
 }
@@ -215,15 +266,20 @@ func TestSFTPWireTransfer(t *testing.T) {
 	for _, tt := range []struct {
 		name, wantPhase                   string
 		openError, writeError, closeError bool
+		stale                             bool
 	}{
 		{name: "immediate consumption"},
+		{name: "replace longer stale archive", stale: true},
 		{name: "open denied", openError: true, wantPhase: "open remote file"},
 		{name: "failed packet inside a pipeline", writeError: true, wantPhase: "write remote file"},
 		{name: "close failure", closeError: true, wantPhase: "close remote file"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			files := &fixtureFiles{
-				data: make([]byte, len(data)), openError: tt.openError, writeError: tt.writeError, closeError: tt.closeError,
+				openError: tt.openError, writeError: tt.writeError, closeError: tt.closeError,
+			}
+			if tt.stale {
+				files.data = bytes.Repeat([]byte("x"), len(data)+writePacketSize)
 			}
 			address, _ := serveSSHFixture(t, true, files)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

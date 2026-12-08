@@ -27,29 +27,40 @@ import (
 )
 
 const (
-	verifierImageEnv     = "SFTP_VERIFIER_IMAGE"
-	verifierRequiredEnv  = "SFTP_VERIFIER_REQUIRED"
-	verifierSpecLabel    = "SFTPArtifact"
-	fixtureContainer     = "sftp-fixture"
-	verifierContainer    = "sftp-verify"
-	fixturePort          = 2222
-	fixtureUsername      = "b02-fixture"
-	fixtureCaseID        = "396001"
-	fixtureMember        = "b02-attempt"
-	sourceFixtureContent = "B-02 read-only PVC fixture\n"
-	nativeUploader       = "/usr/local/bin/must-gather-operator"
+	verifierImageEnv       = "SFTP_VERIFIER_IMAGE"
+	verifierRequiredEnv    = "SFTP_VERIFIER_REQUIRED"
+	expectedUploadImageEnv = "SFTP_EXPECTED_UPLOAD_IMAGE"
+	verifierSpecLabel      = "SFTPArtifact"
+	fixtureContainer       = "sftp-fixture"
+	verifierContainer      = "sftp-verify"
+	fixturePort            = 2222
+	fixtureUsername        = "b02-fixture"
+	fixtureCaseID          = "396001"
+	fixtureMember          = "b02-attempt"
+	sourceFixtureContent   = "B-02 read-only PVC fixture\n"
+	nativeUploader         = "/usr/local/bin/must-gather-operator"
 )
 
-var digestPinnedImage = regexp.MustCompile(`^[^@\s]+@sha256:[a-f0-9]{64}$`)
+const (
+	imageRepositoryComponent = `[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*`
+	registryComponent        = `[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?`
+	imageRegistry            = `(?:` + registryComponent + `(?:\.` + registryComponent + `)*|\[[A-Fa-f0-9:]*:[A-Fa-f0-9:]+\])`
+	sha256Digest             = `sha256:[a-f0-9]{64}`
+)
+
+var digestPinnedImage = regexp.MustCompile(`^(?:` + imageRegistry + `(?::[0-9]+)?/)?` +
+	imageRepositoryComponent + `(?:/` + imageRepositoryComponent + `)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@` + sha256Digest + `$`)
 
 func registerSFTPVerifierSpecs() {
 	ginkgo.DescribeTable("verifies exact SFTP artifacts on a retaining fixture",
 		ginkgo.Label(verifierSpecLabel),
-		func(sourcePVC bool) {
+		func(sourcePVC bool, fixtureMode string) {
 			image := strings.TrimSpace(os.Getenv(verifierImageEnv))
 			if image == "" {
 				ginkgo.Skip("set " + verifierImageEnv + " to run the retaining fixture")
 			}
+			Expect(operatorImage).To(Equal(strings.TrimSpace(os.Getenv(expectedUploadImageEnv))),
+				"deploy the candidate image as OPERATOR_IMAGE before running the retaining fixture")
 
 			name := fmt.Sprintf("mg396-%d", time.Now().UnixNano())
 			secret := &corev1.Secret{
@@ -62,7 +73,7 @@ func registerSFTPVerifierSpecs() {
 			Expect(nonAdminClient.Create(testCtx, secret)).To(Succeed())
 			ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(nonAdminClient.Delete(testCtx, secret)) })
 
-			server := startRetainingFixture(name, image)
+			server := startRetainingFixture(name, image, fixtureMode)
 			host := fmt.Sprintf("%s.%s.svc:%d", name, ns.Name, fixturePort)
 			options := &MustGatherCROptions{
 				UploadTarget: &UploadTargetOptions{
@@ -110,13 +121,18 @@ func registerSFTPVerifierSpecs() {
 
 			logs, err := getContainerLogs(ns.Name, server.Name, fixtureContainer)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(job.Status.Failed).To(BeNumerically(">", 0))
-			Expect(logs).To(ContainSubstring(fmt.Sprintf("rejected generation 1 for %q", "/"+remote)))
-			Expect(logs).To(ContainSubstring(fmt.Sprintf("completed generation 2 for %q", "/"+remote)))
-			verifyRetainedArtifact(name, image, host, remote, member, content, &job, pod, upload)
+			completedGeneration := 1
+			if fixtureMode == "retry" {
+				Expect(job.Status.Failed).To(BeNumerically(">", 0))
+				Expect(logs).To(ContainSubstring(fmt.Sprintf("rejected generation 1 for %q", "/"+remote)))
+				completedGeneration = 2
+			}
+			Expect(logs).To(ContainSubstring(fmt.Sprintf("completed generation %d for %q", completedGeneration, "/"+remote)))
+			verifyRetainedArtifact(name, image, host, remote, member, content, &job, pod, upload, fixtureMode == "stale")
 		},
-		ginkgo.Entry("after a gather retry with reused path", false),
-		ginkgo.Entry("after a read-only source PVC retry with an internal-user path", true),
+		ginkgo.Entry("after a gather retry with reused path", false, "retry"),
+		ginkgo.Entry("after a read-only source PVC retry with an internal-user path", true, "retry"),
+		ginkgo.Entry("rejects a stale archive despite an acknowledged upload", false, "stale"),
 	)
 }
 
@@ -164,6 +180,10 @@ func expectLiveUploadAcknowledged(job *batchv1.Job, owner client.Object, caseID 
 	uploadIndex := slices.IndexFunc(containers, func(container corev1.Container) bool { return container.Name == uploadContainerName })
 	Expect(uploadIndex).To(BeNumerically(">=", 0), "Job must have an upload container")
 	upload := containers[uploadIndex]
+	expectedImage := strings.TrimSpace(os.Getenv(expectedUploadImageEnv))
+	if expectedImage != "" {
+		Expect(upload.Image).To(Equal(expectedImage), "the Job must use the pinned candidate upload image")
+	}
 	Expect(upload.Env).To(ContainElement(corev1.EnvVar{Name: "caseid", Value: caseID}))
 	prefixIndex := slices.IndexFunc(upload.Env, func(env corev1.EnvVar) bool { return env.Name == "FILENAME_PREFIX" })
 	Expect(prefixIndex).To(BeNumerically(">=", 0), "upload container must record the archive prefix")
@@ -172,6 +192,7 @@ func expectLiveUploadAcknowledged(job *batchv1.Job, owner client.Object, caseID 
 	Expect(strings.ContainsAny(prefix, "/\\\r\n")).To(BeFalse())
 	filename := prefix + ".tar.gz"
 	var successful *corev1.Pod
+	var uploadImageID string
 	Eventually(func(g Gomega) {
 		var pods corev1.PodList
 		g.Expect(nonAdminClient.List(testCtx, &pods, client.InNamespace(job.Namespace),
@@ -184,12 +205,22 @@ func expectLiveUploadAcknowledged(job *batchv1.Job, owner client.Object, caseID 
 			for _, status := range pod.Status.ContainerStatuses {
 				if status.Name == uploadContainerName && status.State.Terminated != nil && status.State.Terminated.ExitCode == 0 {
 					successful = pod
+					uploadImageID = status.ImageID
 					return
 				}
 			}
 		}
 		g.Expect(successful).NotTo(BeNil(), "wait for this Job's successful upload container")
 	}).WithTimeout(time.Minute).WithPolling(time.Second).Should(Succeed())
+	if expectedImage != "" {
+		Expect(successful.Spec.Containers).To(ContainElement(And(
+			HaveField("Name", uploadContainerName), HaveField("Image", expectedImage),
+		)), "the successful Pod must use the pinned candidate upload image")
+		Expect(uploadImageID).To(MatchRegexp(`(?:^|[@/])`+sha256Digest+`$`),
+			"the successful upload container must report a runtime image digest")
+	}
+	ginkgo.GinkgoWriter.Printf("Job UID %s, successful upload Pod UID %s, upload image %s (runtime image ID %s)\n",
+		job.UID, successful.UID, upload.Image, uploadImageID)
 	output, err := getContainerLogs(job.Namespace, successful.Name, uploadContainerName)
 	Expect(err).NotTo(HaveOccurred())
 	receipt := fmt.Sprintf("Successfully uploaded %q for case %s.", filename, caseID)
@@ -197,11 +228,11 @@ func expectLiveUploadAcknowledged(job *batchv1.Job, owner client.Object, caseID 
 	return successful, upload, filename
 }
 
-func startRetainingFixture(name, image string) *corev1.Pod {
+func startRetainingFixture(name, image, mode string) *corev1.Pod {
 	ginkgo.GinkgoHelper()
 	server := verifierPod(ns.Name, name, image, fixtureContainer, "/usr/local/bin/sftp-fixture")
 	container := &server.Spec.Containers[0]
-	container.Env = append(fixtureCredentials(name), corev1.EnvVar{Name: "SFTP_FIXTURE_MODE", Value: "retry"})
+	container.Env = append(fixtureCredentials(name), corev1.EnvVar{Name: "SFTP_FIXTURE_MODE", Value: mode})
 	container.Ports = []corev1.ContainerPort{{ContainerPort: fixturePort}}
 	container.ReadinessProbe = &corev1.Probe{
 		ProbeHandler:  corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(fixturePort)}},
@@ -259,7 +290,7 @@ func seedVerifierPVC(name, image string) {
 	Expect(waitForVerifierPod(seed)).To(Equal(corev1.PodSucceeded), "source PVC fixture must be populated")
 }
 
-func verifyRetainedArtifact(name, image, host, remote, member, content string, job *batchv1.Job, attempt *corev1.Pod, upload corev1.Container) {
+func verifyRetainedArtifact(name, image, host, remote, member, content string, job *batchv1.Job, attempt *corev1.Pod, upload corev1.Container, expectStale bool) {
 	ginkgo.GinkgoHelper()
 	pod := verifierPod(ns.Name, name+"-verify", image, verifierContainer, "/usr/local/bin/sftp-verify")
 	pod.Name = ""
@@ -305,6 +336,11 @@ func verifyRetainedArtifact(name, image, host, remote, member, content string, j
 	Expect(err).NotTo(HaveOccurred())
 	ginkgo.GinkgoWriter.Printf("Verifier image %s (runtime image ID %s), Job UID %s, upload Pod UID %s, artifact %q: %s\n",
 		image, imageID, job.UID, attempt.UID, remote, strings.TrimSpace(logs))
+	if expectStale {
+		Expect(phase).To(Equal(corev1.PodFailed))
+		Expect(strings.TrimSpace(logs)).To(Equal("archive verification failed: expected archive member metadata differs"))
+		return
+	}
 	Expect(phase).To(Equal(corev1.PodSucceeded), logs)
 	var result struct {
 		Bytes  int64  `json:"bytes"`

@@ -45,6 +45,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -306,7 +307,7 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 				return r.setValidationFailureStatus(ctx, reqLogger, instance, ValidationSFTPHostAllowlist, allowlistErr)
 			}
 
-			bundle, ready, err := r.sftpCAForPreflight(ctx, instance.Namespace)
+			bundle, ready, err := r.sftpCAForPreflight(ctx, reqLogger, instance.Namespace)
 			if err != nil {
 				return reconcile.Result{}, err
 			}
@@ -365,11 +366,19 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			reqLogger.Info("SFTP credentials validated successfully")
 		}
 
-		// job is not there, create it.
-		err = r.CreateResourceIfNotExists(ctx, instance, instance.Namespace, job)
-		if err != nil {
-			reqLogger.Error(err, "unable to create", "job", job)
-			return r.ManageError(ctx, instance, err)
+		if err := controllerutil.SetControllerReference(instance, job, r.GetScheme()); err != nil {
+			return r.ManageError(ctx, instance, fmt.Errorf("set must-gather Job owner: %w", err))
+		}
+		if err := r.GetClient().Create(ctx, job); err != nil && !errors.IsAlreadyExists(err) {
+			// The Job environment and admission errors can contain proxy credentials.
+			createErr := goerror.New("unable to create must-gather Job")
+			var apiStatus errors.APIStatus
+			var statusCode int32
+			if goerror.As(err, &apiStatus) {
+				statusCode = apiStatus.Status().Code
+			}
+			reqLogger.Error(createErr, "Job creation failed", "job", job.Name, "apiStatusCode", statusCode)
+			return r.ManageError(ctx, instance, createErr)
 		}
 		// Increment prometheus metrics for must gather total
 		localmetrics.MetricMustGatherTotal.Inc()
@@ -888,7 +897,7 @@ func (r *MustGatherReconciler) ensureTrustedCAConfigMap(ctx context.Context, req
 // sftpCAForPreflight reads the effective ConfigMap that the upload Pod mounts.
 // A nil bundle selects system roots. A configured static empty bundle reaches
 // the transport as a non-nil slice and fails its trust check before dialing.
-func (r *MustGatherReconciler) sftpCAForPreflight(ctx context.Context, namespace string) ([]byte, bool, error) {
+func (r *MustGatherReconciler) sftpCAForPreflight(ctx context.Context, reqLogger logr.Logger, namespace string) ([]byte, bool, error) {
 	if r.TrustedCAConfigMap == "" {
 		return nil, true, nil
 	}
@@ -899,12 +908,17 @@ func (r *MustGatherReconciler) sftpCAForPreflight(ctx context.Context, namespace
 		}
 		return nil, false, err
 	}
-	bundle := cm.BinaryData[trustedCABundleKey]
-	if pem, ok := cm.Data[trustedCABundleKey]; ok {
+	bundle, hasBinaryBundle := cm.BinaryData[trustedCABundleKey]
+	pem, hasTextBundle := cm.Data[trustedCABundleKey]
+	if hasTextBundle {
 		bundle = []byte(pem)
 	}
 	if len(bundle) == 0 && cm.Labels[trustedCAInjectionLabel] == "true" {
 		return nil, false, nil
+	}
+	if !hasBinaryBundle && !hasTextBundle {
+		reqLogger.Info("Configured SFTP trusted CA ConfigMap is missing the bundle key. Set the key in this namespace to the verified PEM bundle.",
+			"configMapNamespace", cm.Namespace, "configMapName", cm.Name, "key", trustedCABundleKey)
 	}
 	if bundle == nil {
 		bundle = []byte{}

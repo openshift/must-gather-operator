@@ -171,10 +171,12 @@ The controller forwards effective proxy values in lowercase Job variables. Confi
 
 ## FIPS Mode
 
-The repository's FIPS build uses `FIPS_ENABLED=true`. The SFTP transport also selects compatible SSH algorithms when Go runs in FIPS mode:
-- Build tag: `fips_enabled`
-- `GOEXPERIMENT=boringcrypto` for BoringCrypto-backed crypto
-- `ensure-fips` target runs `configure-fips.sh` — generally requires building inside the provided Dockerfile
+The release and coverage builds use CGO and the `fips_enabled` tag. The
+`ensure-fips` target generates the startup banner. The tag disables MD5 proxy
+Digest authentication. SSH uses the SSH library's defaults in ordinary
+runtime mode. When Go reports FIPS mode, `GOLANG_FIPS=1` enables Red Hat's FIPS
+mode, or the Linux kernel reports FIPS mode, both SFTP callers use the restricted
+SSH algorithms and disable MD5 proxy Digest authentication.
 
 ## Environment Variables
 

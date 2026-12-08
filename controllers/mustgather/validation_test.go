@@ -10,7 +10,6 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -265,7 +264,8 @@ func TestPreflightAndNativeUploadThroughTrustedProxy(t *testing.T) {
 	}
 
 	archiveName := mg.Spec.UploadTarget.SFTP.CaseID + "_" + prefix + ".tar.gz"
-	checkFixtureArchive(t, filepath.Join(internalDirectory, archiveName))
+	memberName := strings.TrimPrefix(filepath.ToSlash(filepath.Join(source, "gather.log")), "/")
+	checkFixtureArchive(t, filepath.Join(internalDirectory, archiveName), memberName)
 	if _, err := os.Stat(filepath.Join(workspace, prefix+".tar.gz")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("native upload did not clean up after acknowledged transfer: %v", err)
 	}
@@ -318,7 +318,7 @@ func serveProxiedSFTPFixture(conn net.Conn, cfg *ssh.ServerConfig, directory str
 	}
 }
 
-func checkFixtureArchive(t *testing.T, filename string) {
+func checkFixtureArchive(t *testing.T, filename, memberName string) {
 	t.Helper()
 	file, err := os.Open(filename)
 	if err != nil {
@@ -331,17 +331,32 @@ func checkFixtureArchive(t *testing.T, filename string) {
 	}
 	defer compressed.Close()
 	archive := tar.NewReader(compressed)
+	found := false
 	for {
-		hdr, err := archive.Next()
+		header, err := archive.Next()
+		if err == io.EOF {
+			break
+		}
 		if err != nil {
-			t.Fatal(fmt.Errorf("find gather.log: %w", err))
+			t.Fatalf("read uploaded tar: %v", err)
 		}
-		if filepath.Base(hdr.Name) == "gather.log" {
-			data, err := io.ReadAll(archive)
-			if err != nil || string(data) != "fixture diagnostic" {
-				t.Fatalf("unexpected archived diagnostic contents: %q, %v", data, err)
-			}
-			return
+		if header.Name != memberName {
+			continue
 		}
+		if found {
+			t.Fatalf("duplicate archive member %q", memberName)
+		}
+		data, err := io.ReadAll(archive)
+		if err != nil || string(data) != "fixture diagnostic" {
+			t.Fatalf("unexpected archived diagnostic contents: %q, %v", data, err)
+		}
+		found = true
+	}
+	// The small fixture reaches gzip EOF well before the trailing data limit.
+	if bytesRead, err := io.CopyN(io.Discard, compressed, 1<<20); err != io.EOF {
+		t.Fatalf("uploaded gzip trailer not validated after %d trailing bytes: %v", bytesRead, err)
+	}
+	if !found {
+		t.Fatalf("missing archive member %q", memberName)
 	}
 }
