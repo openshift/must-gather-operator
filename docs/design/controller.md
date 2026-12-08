@@ -10,6 +10,7 @@
 - The ServiceAccount named in the CR exists in the CR namespace.
 - When `uploadTarget` is SFTP, the referenced Secret has non-empty `username` and `password` keys and SFTP connectivity has been validated.
 - When a `MustGatherPolicy/cluster` object exists, the MustGather SFTP host has passed the allowlist check (see [mustgather-policy.md](mustgather-policy.md)).
+- A configured SFTP trusted CA bundle is read from the effective CR-namespace ConfigMap. Missing ConfigMaps and missing or empty injection-managed bundles requeue before preflight, with no terminal status or warning event.
 - `OPERATOR_SERVICE_ACCOUNT` is available so the controller can reject using its own SA on a CR in the operator namespace.
 
 ## Invariants
@@ -35,6 +36,7 @@
 - Temporary policy cleanup verifies the current controller-owner UID and uses a deletion UID precondition. It runs even when the Job is missing or foreign; it never removes the shared baseline or another request's policy. Retention skips explicit policy cleanup along with Job cleanup; normal owner-reference GC still applies on CR deletion.
 - Filtered NetworkPolicy events enqueue the controller-owned MustGather for upload policies, and every MustGather in the namespace for `must-gather-default`. The enqueued reconcile repairs both policies. Completed CRs never resurrect policies: Reconcile returns before the policy reconcile, and the policy reconcile independently no-ops on `Completed=true` so a policy event arriving mid-cleanup cannot undo it. A request whose Job completes in the same pass may still repair a policy that cleanup then deletes.
 - Desired proxy ports always follow the operator's current proxy settings, not the environment frozen into a running upload container. Changing the operator proxy mid-collection therefore rewrites the policy to the new port while the in-flight upload still dials the old one, which can block that upload; the next request uses the new setting throughout. Gather receives no injected proxy environment.
+- SFTP preflight uses the same transport and trust choice as the Go uploader. The controller retries timeout errors within the three-attempt budget. Reconcile cancellation stops validation without completing the CR. Missing credentials Secrets retain their non-terminal requeue behavior. A present empty credential or unusable configured CA bundle is terminal.
 
 ## Rationale
 

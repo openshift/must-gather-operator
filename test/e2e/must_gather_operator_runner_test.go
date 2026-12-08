@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -38,11 +39,15 @@ func getTestDir() string {
 
 // TestMustGatherOperator is the test entrypoint for e2e tests.
 func TestMustGatherOperator(t *testing.T) {
-	RegisterFailHandler(Fail)
-	testDir := getTestDir()
 	suiteConfig, reporterConfig := GinkgoConfiguration()
+	image := strings.TrimSpace(os.Getenv(verifierImageEnv))
+	required := strings.TrimSpace(suiteConfig.LabelFilter) == verifierSpecLabel || os.Getenv(verifierRequiredEnv) == "true"
+	if (required || image != "") && !digestPinnedImage.MatchString(image) {
+		t.Fatalf("%s must be a digest-pinned image reference for SFTP artifact verification", verifierImageEnv)
+	}
+	RegisterFailHandler(Fail)
 	if _, ok := os.LookupEnv("DISABLE_JUNIT_REPORT"); !ok {
-		reporterConfig.JUnitReport = filepath.Join(testDir, jUnitOutputFilename)
+		reporterConfig.JUnitReport = filepath.Join(getTestDir(), jUnitOutputFilename)
 	}
 	RunSpecs(t, "support-log-gather e2e suite", suiteConfig, reporterConfig)
 }

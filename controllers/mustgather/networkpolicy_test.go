@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-logr/logr"
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
+	"github.com/openshift/must-gather-operator/pkg/sftptransport"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -172,10 +173,16 @@ func TestNetworkPolicyLifecycle(t *testing.T) {
 // Policies are reconciled on every pass, so a policy that is missing or has
 // drifted while the Job runs is restored from the operator's proxy environment.
 func TestActiveJobPolicyRepair(t *testing.T) {
-	for _, scenario := range []string{"absent", "drift", "no extra access"} {
+	for _, scenario := range []string{"absent", "drift", "lowercase proxy", "no extra access"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Setenv("HTTP_PROXY", "http://proxy:8081")
 			t.Setenv("HTTPS_PROXY", "")
+			t.Setenv("http_proxy", "")
+			t.Setenv("https_proxy", "")
+			if scenario == "lowercase proxy" {
+				t.Setenv("HTTP_PROXY", "")
+				t.Setenv("http_proxy", "http://proxy:8081")
+			}
 			mg := networkPolicyRequest("request", "host:2222")
 			if scenario == "no extra access" {
 				// Nothing leaves the Pod: no upload target and no proxy to reach.
@@ -400,7 +407,7 @@ func TestReconcileRequiresUploadPolicy(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "")
 	original := sftpDialFunc
 	t.Cleanup(func() { sftpDialFunc = original })
-	sftpDialFunc = func(context.Context, string, string, string) error { return nil }
+	sftpDialFunc = func(context.Context, sftptransport.Config) error { return nil }
 	for _, fail := range []bool{false, true} {
 		mg := networkPolicyRequest("request", "host:2222")
 		baselineCreated, uploadCreated, jobCreated := false, false, false

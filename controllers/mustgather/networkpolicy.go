@@ -7,12 +7,13 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
-	"github.com/operator-framework/operator-lib/proxy"
+	"github.com/openshift/must-gather-operator/pkg/sftptransport"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -69,35 +70,15 @@ func sftpNetworkPort(host string) (int32, error) {
 	if strings.ContainsAny(host, "/@?# \t\r\n") {
 		return 0, errSFTPPolicyInput
 	}
-	// Reject bracketed non-IPs before normalize turns "[broken]" into "broken:22".
-	if strings.HasPrefix(host, "[") {
-		var h string
-		if containsPort(host) {
-			var err error
-			h, _, err = net.SplitHostPort(host)
-			if err != nil {
-				return 0, errSFTPPolicyInput
-			}
-		} else {
-			// Require a closed "[...]" form; lone "[" or "[unclosed" would panic on slice.
-			if len(host) < 3 || !strings.HasSuffix(host, "]") {
-				return 0, errSFTPPolicyInput
-			}
-			h = host[1 : len(host)-1]
-		}
-		if net.ParseIP(h) == nil {
-			return 0, errSFTPPolicyInput
-		}
-	}
-	addr := normalizeHostAddress(host)
-	if addr == "" {
+	addr, err := sftptransport.NormalizeTarget(host)
+	if err != nil {
 		return 0, errSFTPPolicyInput
 	}
-	h, p, err := net.SplitHostPort(addr)
-	if err != nil || h == "" {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
 		return 0, errSFTPPolicyInput
 	}
-	return numericNetworkPort(p)
+	return numericNetworkPort(port)
 }
 
 func proxyNetworkPort(value string) (int32, error) {
@@ -214,7 +195,11 @@ func (r *MustGatherReconciler) cleanupUploadNetworkPolicy(ctx context.Context, i
 // policy deleted or edited mid-collection is repaired rather than left missing
 // for the rest of the collection.
 func (r *MustGatherReconciler) reconcileNetworkPolicies(ctx context.Context, instance *mustgatherv1.MustGather) error {
-	desired, err := desiredUploadNetworkPolicy(instance, proxy.ReadProxyVarsFromEnv())
+	proxy := sftptransport.ProxySettingsFromEnv(os.Getenv)
+	desired, err := desiredUploadNetworkPolicy(instance, []corev1.EnvVar{
+		{Name: "HTTP_PROXY", Value: proxy.HTTP},
+		{Name: "HTTPS_PROXY", Value: proxy.HTTPS},
+	})
 	if err != nil {
 		return err
 	}

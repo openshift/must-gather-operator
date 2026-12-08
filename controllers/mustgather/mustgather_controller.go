@@ -32,6 +32,7 @@ import (
 	mustgatherv1alpha1 "github.com/openshift/must-gather-operator/api/v1alpha1" //nolint:depguard // MustGatherPolicy is served only as v1alpha1.
 	"github.com/openshift/must-gather-operator/pkg/localmetrics"
 	"github.com/openshift/must-gather-operator/pkg/mustgatherutil"
+	"github.com/openshift/must-gather-operator/pkg/sftptransport"
 	"github.com/redhat-cop/operator-utils/pkg/util"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -201,6 +202,12 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 	// perform CA config map copy, iff set in caller
 	if r.TrustedCAConfigMap != "" {
 		if err := r.ensureTrustedCAConfigMap(ctx, reqLogger, instance); err != nil {
+			if hasSFTPUpload(*instance) {
+				if errors.IsNotFound(err) {
+					return reconcile.Result{RequeueAfter: sftpDependencyRetryDelay}, nil
+				}
+				return reconcile.Result{}, err
+			}
 			reqLogger.Error(err, "failed to ensure trustedCA ConfigMap exists")
 			return r.ManageError(ctx, instance, err)
 		}
@@ -299,6 +306,15 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 				return r.setValidationFailureStatus(ctx, reqLogger, instance, ValidationSFTPHostAllowlist, allowlistErr)
 			}
 
+			bundle, ready, err := r.sftpCAForPreflight(ctx, instance.Namespace)
+			if err != nil {
+				return reconcile.Result{}, err
+			}
+			if !ready {
+				reqLogger.V(4).Info("Waiting for configured SFTP trusted CA bundle")
+				return reconcile.Result{RequeueAfter: sftpDependencyRetryDelay}, nil
+			}
+
 			secretName := instance.Spec.UploadTarget.SFTP.CaseManagementAccountSecretRef.Name
 			userSecret := &corev1.Secret{}
 			err = r.GetClient().Get(ctx, types.NamespacedName{
@@ -330,15 +346,17 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 				return r.setValidationFailureStatus(ctx, reqLogger, instance, ValidationSFTPCredentials, validationErr)
 			}
 
-			// Validate SFTP credentials before creating the job
 			reqLogger.Info("Validating SFTP credentials before creating must-gather job")
-			validationErr := validateSFTPWithRetry(
-				ctx,
-				reqLogger,
-				string(username),
-				string(password),
-				effectiveHost,
-			)
+			validationErr := validateSFTPWithRetry(ctx, reqLogger, sftptransport.Config{
+				Target:     effectiveHost,
+				Username:   string(username),
+				Password:   string(password),
+				Proxy:      sftptransport.ProxySettingsFromEnv(os.Getenv),
+				ProxyCAPEM: bundle,
+			})
+			if ctx.Err() != nil || goerror.Is(validationErr, context.Canceled) {
+				return reconcile.Result{}, nil
+			}
 			if validationErr != nil {
 				reqLogger.Error(validationErr, "SFTP credential validation failed")
 				return r.setValidationFailureStatus(ctx, reqLogger, instance, ProtocolSFTP, goerror.New(sftpValidationFailedUserMessage))
@@ -825,7 +843,8 @@ func (r *MustGatherReconciler) ensureTrustedCAConfigMap(ctx context.Context, req
 					},
 				},
 			},
-			Data: sourceConfigMap.Data,
+			Data:       sourceConfigMap.Data,
+			BinaryData: sourceConfigMap.BinaryData,
 		}
 
 		err = r.GetClient().Create(ctx, newConfigMap)
@@ -864,6 +883,33 @@ func (r *MustGatherReconciler) ensureTrustedCAConfigMap(ctx context.Context, req
 	}
 
 	return nil
+}
+
+// sftpCAForPreflight reads the effective ConfigMap that the upload Pod mounts.
+// A nil bundle selects system roots. A configured static empty bundle reaches
+// the transport as a non-nil slice and fails its trust check before dialing.
+func (r *MustGatherReconciler) sftpCAForPreflight(ctx context.Context, namespace string) ([]byte, bool, error) {
+	if r.TrustedCAConfigMap == "" {
+		return nil, true, nil
+	}
+	cm := &corev1.ConfigMap{}
+	if err := r.GetClient().Get(ctx, types.NamespacedName{Namespace: namespace, Name: r.TrustedCAConfigMap}, cm); err != nil {
+		if errors.IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	bundle := cm.BinaryData[trustedCABundleKey]
+	if pem, ok := cm.Data[trustedCABundleKey]; ok {
+		bundle = []byte(pem)
+	}
+	if len(bundle) == 0 && cm.Labels[trustedCAInjectionLabel] == "true" {
+		return nil, false, nil
+	}
+	if bundle == nil {
+		bundle = []byte{}
+	}
+	return bundle, true, nil
 }
 
 // cleanupTrustedCAConfigMap removes the owner reference for the given instance from the trustedCA ConfigMap.
