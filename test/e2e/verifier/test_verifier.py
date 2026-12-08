@@ -45,6 +45,21 @@ class TransportTest(unittest.TestCase):
         with self.assertRaisesRegex(verifier.VerificationError, "invalid proxy configuration"):
             verifier.proxy_from_env("sftp.fixture.test", 22, {"HTTPS_PROXY": "socks5://proxy.fixture.test"})
 
+    def test_proxy_userinfo_accepts_literal_sub_delimiters_and_checks_escapes(self):
+        url = "http://user!name:p%3A%2520@proxy.fixture.test:3128"
+        proxy = verifier.proxy_from_env("sftp.fixture.test", 22, {"HTTPS_PROXY": url})
+        self.assertEqual(proxy.credentials, ("user!name", "p:%20"))
+        self.assertEqual(
+            verifier.proxy_auth(['Basic realm="fixture"'], proxy.credentials, "sftp.fixture.test:22", strict=True),
+            "Basic " + base64.b64encode(b"user!name:p:%20").decode(),
+        )
+        for malformed in ("user:%XZ", "user:p%0a", "user:p:extra", "user@extra:p"):
+            with self.subTest(userinfo=malformed):
+                with self.assertRaises(verifier.VerificationError):
+                    verifier.proxy_from_env(
+                        "sftp.fixture.test", 22, {"HTTPS_PROXY": "http://{}@proxy.fixture.test".format(malformed)},
+                    )
+
     def test_strict_digest_prefers_sha256_and_uses_connect_authority(self):
         headers = [
             'Basic realm="fallback", Digest realm="test", nonce="m", algorithm=MD5, qop="auth"',
@@ -63,7 +78,9 @@ class TransportTest(unittest.TestCase):
         self.assertIn("algorithm=SHA-256", authorization)
         with self.assertRaisesRegex(verifier.VerificationError, "no permitted Digest"):
             verifier.proxy_auth(headers[:1], credentials, target, strict=True)
-        self.assertTrue(verifier.proxy_auth(headers[:1], credentials, target, strict=False).startswith("Digest "))
+        digest = verifier.proxy_auth(headers[:1], credentials, target, strict=False)
+        self.assertTrue(digest.startswith("Digest "))
+        self.assertIn("algorithm=MD5", digest)
         self.assertEqual(
             verifier.proxy_auth(['Basic realm="fixture"'], credentials, target, strict=True),
             "Basic " + base64.b64encode(b"user:password").decode(),

@@ -8,6 +8,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 	"io"
 	"log"
@@ -41,6 +42,7 @@ func main() {
 		log.Fatal(err)
 	}
 	handlers.FilePut = &fileWriter{storage: handlers.FilePut, mode: mode}
+	handlers.FileCmd = boundedFileCommands{handlers.FileCmd.(fixtureFileCommands)}
 
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -57,7 +59,7 @@ func main() {
 			MACs:         []string{ssh.HMACSHA256ETM, ssh.HMACSHA256},
 		},
 		PasswordCallback: func(meta ssh.ConnMetadata, provided []byte) (*ssh.Permissions, error) {
-			if meta.User() != username || string(provided) != password {
+			if meta.User() != username || subtle.ConstantTimeCompare(provided, []byte(password)) != 1 {
 				return nil, errors.New("fixture authentication failed")
 			}
 			return nil, nil
@@ -117,6 +119,25 @@ func serve(conn net.Conn, config *ssh.ServerConfig, handlers sftp.Handlers) {
 		}
 		_ = channel.Close()
 	}
+}
+
+// Preserve the in-memory handler's SFTP extensions while bounding size changes.
+type fixtureFileCommands interface {
+	sftp.PosixRenameFileCmder
+	sftp.StatVFSFileCmder
+}
+
+type boundedFileCommands struct{ fixtureFileCommands }
+
+func (c boundedFileCommands) Filecmd(request *sftp.Request) error {
+	if request.Method == "Setstat" && request.AttrFlags().Size && !validArchiveSize(request.Attributes()) {
+		return os.ErrInvalid
+	}
+	return c.fixtureFileCommands.Filecmd(request)
+}
+
+func validArchiveSize(attrs *sftp.FileStat) bool {
+	return attrs != nil && attrs.Size <= maxArchiveBytes
 }
 
 type fileWriter struct {

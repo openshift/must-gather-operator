@@ -140,7 +140,8 @@ def proxy_from_env(host, port, env):
         credentials = ()
         if separator:
             encoded = userinfo.partition(":")
-            if not all(re.fullmatch(r"(?:[a-zA-Z0-9._~-]|%[a-fA-F0-9]{2})*", field) for field in encoded[::2]):
+            component = r"(?:[-a-zA-Z0-9._~!$&'()*+,;=]|%[a-fA-F0-9]{2})*"
+            if not all(re.fullmatch(component, field) for field in encoded[::2]):
                 raise ValueError
             credentials = tuple(clean_setting(unquote(field, errors="strict")) for field in encoded[::2])
         return Proxy(parsed.scheme, host, port, credentials)
@@ -178,6 +179,8 @@ def auth_offers(headers):
 def digest_option(params, strict):
     if "" in params or "realm" not in params or not params.get("nonce"):
         return None
+    # RFC 7616 defaults to MD5 for legacy challenges. Match uploader
+    # interoperability in standard mode and reject MD5 in strict mode.
     alg = params.get("algorithm", "MD5").upper()
     base = alg.removesuffix("-SESS")
     hashes = {"MD5": (1, "md5"), "SHA-256": (2, "sha256"), "SHA-512-256": (3, "sha512_256")}
@@ -194,6 +197,8 @@ def digest_option(params, strict):
 
 
 def digest_header(option, credentials, target, cnonce):
+    # Digest covers the CONNECT authority and negotiated algorithm. The
+    # verifier opens CONNECT before handing the tunnel to curl/libssh.
     _, algorithm, wire_algorithm, qop, params = option
 
     def hash_bytes(data):
