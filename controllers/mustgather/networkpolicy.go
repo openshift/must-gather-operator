@@ -19,10 +19,13 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 var errSFTPPolicyInput = goerror.New("invalid SFTP destination host or port")
@@ -271,6 +274,47 @@ func baselineNetworkPolicy(namespace string) *networkingv1.NetworkPolicy {
 			},
 		},
 	}
+}
+
+// mapNetworkPolicy enqueues MustGather reconciles for NetworkPolicy events.
+// must-gather-default is shared and ownerless, so every MustGather in that
+// namespace is enqueued. Controller-owned upload policies enqueue their owner.
+func (r *MustGatherReconciler) mapNetworkPolicy(ctx context.Context, obj client.Object) []reconcile.Request {
+	np, ok := obj.(*networkingv1.NetworkPolicy)
+	if !ok || np == nil {
+		return nil
+	}
+	if np.Name == baselineNetworkPolicyName {
+		return r.mustGathersInNamespace(ctx, np.Namespace)
+	}
+	owner := metav1.GetControllerOf(np)
+	if owner == nil || owner.Kind != "MustGather" {
+		return nil
+	}
+	gv, err := schema.ParseGroupVersion(owner.APIVersion)
+	if err != nil || gv.Group != mustgatherv1.GroupVersion.Group {
+		return nil
+	}
+	return []reconcile.Request{{
+		NamespacedName: types.NamespacedName{Name: owner.Name, Namespace: np.Namespace},
+	}}
+}
+
+func (r *MustGatherReconciler) mustGathersInNamespace(ctx context.Context, namespace string) []reconcile.Request {
+	list := &mustgatherv1.MustGatherList{}
+	if err := r.GetClient().List(ctx, list, client.InNamespace(namespace)); err != nil {
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		reqs = append(reqs, reconcile.Request{
+			NamespacedName: types.NamespacedName{Name: list.Items[i].Name, Namespace: namespace},
+		})
+	}
+	slices.SortFunc(reqs, func(a, b reconcile.Request) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return reqs
 }
 
 func (r *MustGatherReconciler) ensureBaselineNetworkPolicy(ctx context.Context, namespace string) error {

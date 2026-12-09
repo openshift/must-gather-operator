@@ -655,6 +655,80 @@ func TestReconcileRequiresBaseline(t *testing.T) {
 	}
 }
 
+func TestMapNetworkPolicy(t *testing.T) {
+	mgA := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "mg-b", Namespace: "ns", UID: "uid-b"}}
+	mgB := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "mg-a", Namespace: "ns", UID: "uid-a"}}
+	mgOtherNS := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "mg-other", Namespace: "other", UID: "uid-other"}}
+	r := newNetworkPolicyTestReconciler(t, []client.Object{mgA, mgB, mgOtherNS}, interceptClient{})
+
+	t.Run("baseline enqueues mustgathers in the same namespace", func(t *testing.T) {
+		got := r.mapNetworkPolicy(context.Background(), baselineNetworkPolicy("ns"))
+		want := []reconcile.Request{
+			{NamespacedName: types.NamespacedName{Name: "mg-a", Namespace: "ns"}},
+			{NamespacedName: types.NamespacedName{Name: "mg-b", Namespace: "ns"}},
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("baseline in empty namespace enqueues nothing", func(t *testing.T) {
+		got := r.mapNetworkPolicy(context.Background(), baselineNetworkPolicy("empty"))
+		if len(got) != 0 {
+			t.Fatalf("got %#v, want none", got)
+		}
+	})
+
+	t.Run("owned upload policy enqueues its mustgather", func(t *testing.T) {
+		np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{
+			Name: uploadNetworkPolicyName(mgA.Name), Namespace: mgA.Namespace,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(mgA, mustgatherv1.GroupVersion.WithKind("MustGather"))},
+		}}
+		got := r.mapNetworkPolicy(context.Background(), np)
+		want := []reconcile.Request{{NamespacedName: types.NamespacedName{Name: mgA.Name, Namespace: mgA.Namespace}}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("unowned or foreign policy enqueues nothing", func(t *testing.T) {
+		other := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "other-network-policy", Namespace: "ns"}}
+		if got := r.mapNetworkPolicy(context.Background(), other); got != nil {
+			t.Fatalf("unowned: got %#v", got)
+		}
+		foreign := other.DeepCopy()
+		foreign.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "dep", Controller: ptr.To(true)}}
+		if got := r.mapNetworkPolicy(context.Background(), foreign); got != nil {
+			t.Fatalf("foreign owner: got %#v", got)
+		}
+		wrongGroup := other.DeepCopy()
+		wrongGroup.OwnerReferences = []metav1.OwnerReference{{APIVersion: "example.com/v1", Kind: "MustGather", Name: "mg-a", Controller: ptr.To(true)}}
+		if got := r.mapNetworkPolicy(context.Background(), wrongGroup); got != nil {
+			t.Fatalf("wrong group: got %#v", got)
+		}
+	})
+
+	t.Run("non networkpolicy is ignored", func(t *testing.T) {
+		if got := r.mapNetworkPolicy(context.Background(), mgA); got != nil {
+			t.Fatalf("got %#v", got)
+		}
+		if got := r.mapNetworkPolicy(context.Background(), nil); got != nil {
+			t.Fatalf("nil: got %#v", got)
+		}
+	})
+
+	t.Run("list failure enqueues nothing", func(t *testing.T) {
+		failing := newNetworkPolicyTestReconciler(t, []client.Object{mgA}, interceptClient{
+			onList: func(context.Context, client.ObjectList, ...client.ListOption) error {
+				return errors.New("list failed")
+			},
+		})
+		if got := failing.mapNetworkPolicy(context.Background(), baselineNetworkPolicy("ns")); got != nil {
+			t.Fatalf("got %#v", got)
+		}
+	})
+}
+
 func TestCompletedRequestDoesNotCreateJob(t *testing.T) {
 	for _, retain := range []bool{false, true} {
 		mg := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: "ns", UID: "request"}, Spec: mustgatherv1.MustGatherSpec{RetainResourcesOnCompletion: ptr.To(retain)}, Status: &mustgatherv1.MustGatherStatus{Completed: ptr.To(true)}}
