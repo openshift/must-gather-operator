@@ -83,10 +83,6 @@ func blockMustGatherRestrictedNamespacesPolicyBinding() *admissionregistrationv1
 
 func protectManagedBaselineNetworkPolicy() *admissionregistrationv1.ValidatingAdmissionPolicy {
 	failurePolicy := admissionregistrationv1.Fail
-	// UPDATE only. DELETE stays allowed so namespace garbage collection can
-	// remove the object. oldObject is required so stripping the managed-by
-	// label in the same patch is still denied. Unlabeled same-name objects
-	// are not protected. CREATE is not matched.
 	expression := fmt.Sprintf(
 		`!has(oldObject.metadata.labels) || !(%q in oldObject.metadata.labels) || oldObject.metadata.labels[%q] != %q`,
 		networkPolicyManagedBy, networkPolicyManagedBy, networkPolicyManager,

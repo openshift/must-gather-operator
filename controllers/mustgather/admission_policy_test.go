@@ -261,6 +261,9 @@ func TestProtectManagedBaselineNetworkPolicy(t *testing.T) {
 	if len(rule.Operations) != 1 || rule.Operations[0] != admissionregistrationv1.Update {
 		t.Fatalf("expected single UPDATE operation, got %v", rule.Operations)
 	}
+	if containsOperation(rule.Operations, admissionregistrationv1.Delete) || containsOperation(rule.Operations, admissionregistrationv1.Create) {
+		t.Fatalf("DELETE and CREATE must not be matched, got %v", rule.Operations)
+	}
 	if len(rule.APIGroups) != 1 || rule.APIGroups[0] != "networking.k8s.io" {
 		t.Fatalf("expected apiGroup networking.k8s.io, got %v", rule.APIGroups)
 	}
@@ -269,6 +272,9 @@ func TestProtectManagedBaselineNetworkPolicy(t *testing.T) {
 	}
 	if len(rule.Resources) != 1 || rule.Resources[0] != "networkpolicies" {
 		t.Fatalf("expected resource networkpolicies, got %v", rule.Resources)
+	}
+	if len(vap.Spec.MatchConditions) != 0 {
+		t.Fatalf("UPDATE-only policy must not use matchConditions, got %#v", vap.Spec.MatchConditions)
 	}
 	if len(vap.Spec.Validations) != 1 {
 		t.Fatalf("expected 1 validation, got %d", len(vap.Spec.Validations))
@@ -279,6 +285,9 @@ func TestProtectManagedBaselineNetworkPolicy(t *testing.T) {
 	}
 	if !strings.Contains(expr, networkPolicyManagedBy) || !strings.Contains(expr, networkPolicyManager) {
 		t.Fatalf("expression %q should mention %q and %q", expr, networkPolicyManagedBy, networkPolicyManager)
+	}
+	if strings.Contains(vap.Spec.Validations[0].Message, "deleted") {
+		t.Fatalf("message should not mention deletion, got %q", vap.Spec.Validations[0].Message)
 	}
 
 	binding := protectManagedBaselineNetworkPolicyBinding()
@@ -293,8 +302,19 @@ func TestProtectManagedBaselineNetworkPolicy(t *testing.T) {
 	}
 }
 
+func containsOperation(ops []admissionregistrationv1.OperationType, want admissionregistrationv1.OperationType) bool {
+	for _, op := range ops {
+		if op == want {
+			return true
+		}
+	}
+	return false
+}
+
 func TestEnsureAdmissionPolicyCreatesBoth(t *testing.T) {
 	r := newAdmissionPolicyReconciler(t, nil)
+	r.OperatorNamespace = "openshift-must-gather-operator"
+	r.OperatorServiceAccountName = "must-gather-operator"
 	if err := r.ensureAdmissionPolicy(context.TODO(), r.GetClient(), r.GetClient()); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -312,5 +332,71 @@ func TestEnsureAdmissionPolicyCreatesBoth(t *testing.T) {
 	}
 	if len(restricted.Spec.Validations) != 6 {
 		t.Fatalf("restricted-namespaces VAP regressions: expected 6 validations, got %d", len(restricted.Spec.Validations))
+	}
+	protected := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+	if err := r.GetClient().Get(context.TODO(), client.ObjectKey{Name: protectManagedBaselineNetworkPolicyName}, protected); err != nil {
+		t.Fatal(err)
+	}
+	if protected.Spec.MatchConstraints == nil || len(protected.Spec.MatchConstraints.ResourceRules) != 1 {
+		t.Fatal("expected one resourceRule on the applied baseline VAP")
+	}
+	ops := protected.Spec.MatchConstraints.ResourceRules[0].Operations
+	if !containsOperation(ops, admissionregistrationv1.Update) {
+		t.Fatalf("applied baseline VAP must match UPDATE, got %v", ops)
+	}
+	if containsOperation(ops, admissionregistrationv1.Delete) {
+		t.Fatalf("applied baseline VAP must not match DELETE, got %v", ops)
+	}
+	if len(protected.Spec.MatchConditions) != 0 {
+		t.Fatalf("applied baseline VAP must not use matchConditions, got %d", len(protected.Spec.MatchConditions))
+	}
+}
+
+func TestEnsureAdmissionPolicyUpgradesBaselineVAP(t *testing.T) {
+	failurePolicy := admissionregistrationv1.Fail
+	stale := &admissionregistrationv1.ValidatingAdmissionPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: protectManagedBaselineNetworkPolicyName},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: &failurePolicy,
+			MatchConstraints: &admissionregistrationv1.MatchResources{
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{
+					{
+						ResourceNames: []string{baselineNetworkPolicyName},
+						RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+							Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Update, admissionregistrationv1.Delete},
+							Rule: admissionregistrationv1.Rule{
+								APIGroups:   []string{"networking.k8s.io"},
+								APIVersions: []string{"v1"},
+								Resources:   []string{"networkpolicies"},
+							},
+						},
+					},
+				},
+			},
+			Validations: []admissionregistrationv1.Validation{{
+				Expression: "true",
+				Message:    "stale",
+			}},
+		},
+	}
+	r := newAdmissionPolicyReconciler(t, []client.Object{stale})
+	r.OperatorNamespace = "openshift-must-gather-operator"
+	r.OperatorServiceAccountName = "must-gather-operator"
+	if err := r.ensureAdmissionPolicy(context.TODO(), r.GetClient(), r.GetClient()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	updated := &admissionregistrationv1.ValidatingAdmissionPolicy{}
+	if err := r.GetClient().Get(context.TODO(), client.ObjectKey{Name: protectManagedBaselineNetworkPolicyName}, updated); err != nil {
+		t.Fatal(err)
+	}
+	ops := updated.Spec.MatchConstraints.ResourceRules[0].Operations
+	if !containsOperation(ops, admissionregistrationv1.Update) {
+		t.Fatalf("upgrade must keep UPDATE, got %v", ops)
+	}
+	if containsOperation(ops, admissionregistrationv1.Delete) {
+		t.Fatalf("upgrade must drop DELETE, got %v", ops)
+	}
+	if len(updated.Spec.MatchConditions) != 0 {
+		t.Fatalf("upgrade must drop matchConditions, got %d", len(updated.Spec.MatchConditions))
 	}
 }
