@@ -120,6 +120,13 @@ const (
 	vaultOfflineTokenKey          = "offline-token-e2e"
 	refreshSFTPTokenScript        = "refresh-sftp-token.sh"
 	refreshSFTPTokenScriptTimeout = 60 * time.Second
+
+	// MustGather Job NetworkPolicy names/labels (controllers/mustgather/constant.go).
+	baselineNetworkPolicyName = "must-gather-default"
+	networkPolicyManagedBy    = "must-gather.openshift.io/managed-by"
+	networkPolicyManager      = "must-gather-operator"
+	networkPolicyLabel        = "must-gather.openshift.io/network-policy"
+	jobNetworkPolicyLabel     = "must-gather.openshift.io/job"
 )
 
 //go:embed testdata/*
@@ -1484,6 +1491,13 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 			}).WithTimeout(30*time.Second).WithPolling(5*time.Second).Should(BeTrue(),
 				"Job should NOT be created when SFTP credentials fail validation")
 
+			ginkgo.By("Verifying SFTP NetworkPolicy is not created without a Job")
+			Expect(apierrors.IsNotFound(adminClient.Get(testCtx, client.ObjectKey{
+				Name:      sftpNetworkPolicyName(mustGatherName),
+				Namespace: ns.Name,
+			}, &networkingv1.NetworkPolicy{}))).To(BeTrue(),
+				"per-CR SFTP NetworkPolicy must not exist when SFTP validation fails before Job creation")
+
 			ginkgo.GinkgoWriter.Println("Verified: No Job created due to invalid SFTP credentials (fail-fast validation)")
 		})
 
@@ -2047,6 +2061,107 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 
 			ginkgo.GinkgoWriter.Printf("Proxy upload completed — Status: %s, Reason: %s\n",
 				ptr.Deref(fetchedMG.Status.Status, ""), ptr.Deref(fetchedMG.Status.Reason, ""))
+		})
+
+		ginkgo.It("should create, restore, and garbage-collect the per-CR SFTP NetworkPolicy while a Job is running [Skipped:Disconnected]", func() {
+			ginkgo.By("Getting SFTP credentials from Vault")
+			sftpUsername, sftpPassword, err := getCaseCreds()
+			Expect(err).NotTo(HaveOccurred(), "Failed to get SFTP credentials from Vault")
+
+			ginkgo.By("Creating case-management-creds-valid secret")
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      caseManagementSecretNameValid,
+					Namespace: ns.Name,
+					Labels:    map[string]string{"test": nonAdminLabel},
+				},
+				Type: corev1.SecretTypeOpaque,
+				StringData: map[string]string{
+					"username": sftpUsername,
+					"password": sftpPassword,
+				},
+			}
+			err = nonAdminClient.Create(testCtx, secret)
+			if err != nil && !apierrors.IsAlreadyExists(err) {
+				Expect(err).NotTo(HaveOccurred(), "Failed to create case management secret")
+			}
+
+			mustGatherCR = createMustGatherCR(mustGatherName, ns.Name, serviceAccount, true, &MustGatherCROptions{
+				UploadTarget: &UploadTargetOptions{
+					CaseID:       generateTestCaseID(),
+					SecretName:   caseManagementSecretNameValid,
+					InternalUser: false,
+					Host:         prodHostName,
+				},
+			})
+
+			ginkgo.By("Waiting for Job creation")
+			job := &batchv1.Job{}
+			Eventually(func(g Gomega) {
+				mg := &mustgatherv1.MustGather{}
+				g.Expect(nonAdminClient.Get(testCtx, client.ObjectKey{
+					Name: mustGatherName, Namespace: ns.Name,
+				}, mg)).To(Succeed())
+				if mg.Status != nil && ptr.Deref(mg.Status.Status, "") == "Failed" {
+					ginkgo.Fail(fmt.Sprintf("MustGather validation failed before Job creation: %s", ptr.Deref(mg.Status.Reason, "")))
+				}
+				g.Expect(nonAdminClient.Get(testCtx, client.ObjectKey{
+					Name: mustGatherName, Namespace: ns.Name,
+				}, job)).To(Succeed(), "Job should be created for MustGather with UploadTarget")
+			}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
+			expectJobNetworkPolicyLabels(job, mustGatherName)
+
+			sftpName := sftpNetworkPolicyName(mustGatherName)
+			sftpNP := &networkingv1.NetworkPolicy{}
+			ginkgo.By("Waiting for the per-CR SFTP NetworkPolicy")
+			Eventually(func() error {
+				return adminClient.Get(testCtx, client.ObjectKey{Name: sftpName, Namespace: ns.Name}, sftpNP)
+			}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).Should(Succeed(),
+				"operator should create must-gather-<cr>-sftp with the Job")
+			Expect(sftpNP.Labels).To(HaveKeyWithValue(networkPolicyManagedBy, networkPolicyManager))
+			Expect(metav1.IsControlledBy(sftpNP, mustGatherCR)).To(BeTrue(),
+				"SFTP NetworkPolicy must be owned by the MustGather so CR delete garbage-collects it")
+			Expect(sftpNP.Spec.PodSelector.MatchLabels).To(HaveKeyWithValue(jobNetworkPolicyLabel, mustGatherName))
+			Expect(sftpNP.Spec.PolicyTypes).To(ConsistOf(networkingv1.PolicyTypeEgress))
+			Expect(networkPolicyHasTCPPort(sftpNP, 22)).To(BeTrue(), "SFTP NetworkPolicy must allow TCP/22")
+			desiredSpec := sftpNP.Spec.DeepCopy()
+
+			ginkgo.By("Restoring SFTP NetworkPolicy spec after UPDATE")
+			sftpNP.Spec.Egress = []networkingv1.NetworkPolicyEgressRule{{}}
+			Expect(adminClient.Update(testCtx, sftpNP)).To(Succeed(),
+				"VAP must not deny UPDATE of the per-CR SFTP NetworkPolicy")
+			Eventually(func(g Gomega) {
+				got := &networkingv1.NetworkPolicy{}
+				g.Expect(adminClient.Get(testCtx, client.ObjectKey{Name: sftpName, Namespace: ns.Name}, got)).To(Succeed())
+				g.Expect(got.Spec).To(Equal(*desiredSpec), "operator must restore drifted SFTP NetworkPolicy spec")
+			}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
+
+			ginkgo.By("Recreating SFTP NetworkPolicy after DELETE")
+			Expect(adminClient.Get(testCtx, client.ObjectKey{Name: sftpName, Namespace: ns.Name}, sftpNP)).To(Succeed())
+			oldUID := sftpNP.UID
+			Expect(adminClient.Delete(testCtx, sftpNP)).To(Succeed())
+			Eventually(func(g Gomega) {
+				got := &networkingv1.NetworkPolicy{}
+				g.Expect(adminClient.Get(testCtx, client.ObjectKey{Name: sftpName, Namespace: ns.Name}, got)).To(Succeed())
+				g.Expect(got.UID).NotTo(Equal(oldUID), "deleted SFTP NetworkPolicy must be recreated")
+				g.Expect(metav1.IsControlledBy(got, mustGatherCR)).To(BeTrue())
+				g.Expect(got.Spec).To(Equal(*desiredSpec))
+			}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
+
+			ginkgo.By("Garbage-collecting the SFTP NetworkPolicy when the MustGather is deleted")
+			Expect(nonAdminClient.Delete(testCtx, mustGatherCR)).To(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(nonAdminClient.Get(testCtx,
+					client.ObjectKey{Name: mustGatherName, Namespace: ns.Name},
+					&mustgatherv1.MustGather{}))
+			}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(BeTrue())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(adminClient.Get(testCtx,
+					client.ObjectKey{Name: sftpName, Namespace: ns.Name},
+					&networkingv1.NetworkPolicy{}))
+			}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(BeTrue(),
+				"owned SFTP NetworkPolicy must be removed with the MustGather")
+			mustGatherCR = nil
 		})
 
 	})
@@ -3868,7 +3983,7 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 				},
 			}
 			if managed {
-				np.Labels = map[string]string{"must-gather.openshift.io/managed-by": "must-gather-operator"}
+				np.Labels = map[string]string{networkPolicyManagedBy: networkPolicyManager}
 			}
 			return np
 		}
@@ -3877,10 +3992,10 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 			ginkgo.By("Using the operator-created must-gather-default from earlier Jobs")
 			managed := &networkingv1.NetworkPolicy{}
 			Eventually(func() error {
-				return adminClient.Get(testCtx, client.ObjectKey{Namespace: ns.Name, Name: "must-gather-default"}, managed)
+				return adminClient.Get(testCtx, client.ObjectKey{Namespace: ns.Name, Name: baselineNetworkPolicyName}, managed)
 			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(Succeed(),
 				"must-gather-default should already exist in the suite namespace")
-			Expect(managed.Labels).To(HaveKeyWithValue("must-gather.openshift.io/managed-by", "must-gather-operator"))
+			expectManagedBaselineNetworkPolicy(managed)
 			originalSpec := managed.Spec.DeepCopy()
 
 			ginkgo.By("UPDATE of the operator-created baseline must be denied")
@@ -3889,10 +4004,17 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 			Expect(err).To(HaveOccurred(), "VAP should reject UPDATE of managed must-gather-default")
 			Expect(apierrors.IsForbidden(err) || apierrors.IsInvalid(err)).To(BeTrue(),
 				"expected Forbidden or Invalid from VAP denial, got: %v", err)
-			Expect(err.Error()).To(ContainSubstring("must-gather-default"))
+			Expect(err.Error()).To(ContainSubstring(baselineNetworkPolicyName))
 
-			Expect(adminClient.Get(testCtx, client.ObjectKey{Namespace: ns.Name, Name: "must-gather-default"}, managed)).To(Succeed())
+			Expect(adminClient.Get(testCtx, client.ObjectKey{Namespace: ns.Name, Name: baselineNetworkPolicyName}, managed)).To(Succeed())
 			Expect(managed.Spec).To(Equal(*originalSpec), "operator-created baseline spec must be unchanged")
+
+			ginkgo.By("UPDATE that strips the managed-by label must be denied")
+			delete(managed.Labels, networkPolicyManagedBy)
+			err = adminClient.Update(testCtx, managed)
+			Expect(err).To(HaveOccurred(), "VAP CEL matches oldObject labels, so stripping managed-by must still be denied")
+			Expect(apierrors.IsForbidden(err) || apierrors.IsInvalid(err)).To(BeTrue(),
+				"expected Forbidden or Invalid from VAP denial, got: %v", err)
 
 			ginkgo.By("UPDATE of a differently named NetworkPolicy with the managed-by label must be allowed")
 			other := npFixture(ns.Name, "other-network-policy", true)
@@ -3907,10 +4029,50 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 			defer func() {
 				_ = adminClient.Delete(testCtx, testNs)
 			}()
-			unmanaged := npFixture(testNs.Name, "must-gather-default", false)
+			unmanaged := npFixture(testNs.Name, baselineNetworkPolicyName, false)
 			Expect(adminClient.Create(testCtx, unmanaged)).To(Succeed())
 			unmanaged.Spec.Egress = []networkingv1.NetworkPolicyEgressRule{{}}
 			Expect(adminClient.Update(testCtx, unmanaged)).To(Succeed())
+		})
+
+		ginkgo.It("should label Jobs for the baseline policy and recreate must-gather-default after DELETE while a Job is running", func() {
+			mgName := fmt.Sprintf("np-restore-%d", time.Now().UnixNano()%100000)
+			mustGatherCR := createMustGatherCR(mgName, ns.Name, serviceAccount, false, nil)
+			defer func() {
+				_ = nonAdminClient.Delete(testCtx, mustGatherCR)
+				Eventually(func() bool {
+					return apierrors.IsNotFound(nonAdminClient.Get(testCtx,
+						client.ObjectKey{Name: mgName, Namespace: ns.Name},
+						&mustgatherv1.MustGather{}))
+				}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(BeTrue())
+			}()
+
+			ginkgo.By("Waiting for Job creation")
+			job := &batchv1.Job{}
+			Eventually(func() error {
+				return adminClient.Get(testCtx, client.ObjectKey{Name: mgName, Namespace: ns.Name}, job)
+			}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(Succeed())
+			expectJobNetworkPolicyLabels(job, mgName)
+
+			ginkgo.By("Capturing the operator-created baseline before DELETE")
+			baseline := &networkingv1.NetworkPolicy{}
+			Eventually(func() error {
+				return adminClient.Get(testCtx, client.ObjectKey{Namespace: ns.Name, Name: baselineNetworkPolicyName}, baseline)
+			}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
+			expectManagedBaselineNetworkPolicy(baseline)
+			oldUID := baseline.UID
+			desiredSpec := baseline.Spec.DeepCopy()
+
+			ginkgo.By("Deleting must-gather-default; VAP must allow DELETE so the watch can restore it")
+			Expect(adminClient.Delete(testCtx, baseline)).To(Succeed())
+			Eventually(func(g Gomega) {
+				got := &networkingv1.NetworkPolicy{}
+				g.Expect(adminClient.Get(testCtx, client.ObjectKey{Namespace: ns.Name, Name: baselineNetworkPolicyName}, got)).To(Succeed())
+				g.Expect(got.UID).NotTo(Equal(oldUID), "deleted baseline must be recreated by an unfinished MustGather")
+				g.Expect(got.Spec).To(Equal(*desiredSpec))
+			}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
+			Expect(adminClient.Get(testCtx, client.ObjectKey{Namespace: ns.Name, Name: baselineNetworkPolicyName}, baseline)).To(Succeed())
+			expectManagedBaselineNetworkPolicy(baseline)
 		})
 	})
 
@@ -4985,6 +5147,38 @@ func containerHasTrustedCAMount(c corev1.Container) bool {
 	for _, m := range c.VolumeMounts {
 		if m.Name == trustedCAVolumeNameE2E && m.MountPath == trustedCAMountPathE2E {
 			return m.ReadOnly
+		}
+	}
+	return false
+}
+
+func sftpNetworkPolicyName(crName string) string {
+	return "must-gather-" + crName + "-sftp"
+}
+
+func expectJobNetworkPolicyLabels(job *batchv1.Job, crName string) {
+	Expect(job.Spec.Template.Labels).To(HaveKeyWithValue(networkPolicyLabel, "default"),
+		"Job pods must match the shared must-gather-default selector")
+	Expect(job.Spec.Template.Labels).To(HaveKeyWithValue(jobNetworkPolicyLabel, crName),
+		"Job pods must match the per-CR SFTP NetworkPolicy selector")
+}
+
+func expectManagedBaselineNetworkPolicy(np *networkingv1.NetworkPolicy) {
+	Expect(np.Name).To(Equal(baselineNetworkPolicyName))
+	Expect(np.Labels).To(HaveKeyWithValue(networkPolicyManagedBy, networkPolicyManager))
+	Expect(np.OwnerReferences).To(BeEmpty(), "baseline NetworkPolicy must be ownerless so namespace deletion can garbage-collect it")
+	Expect(np.Spec.PodSelector.MatchLabels).To(HaveKeyWithValue(networkPolicyLabel, "default"))
+	Expect(np.Spec.PolicyTypes).To(ConsistOf(networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress))
+	Expect(np.Spec.Egress).To(HaveLen(2), "baseline must allow DNS and the Kubernetes API")
+	Expect(networkPolicyHasTCPPort(np, 6443)).To(BeTrue(), "baseline must allow TCP/6443")
+}
+
+func networkPolicyHasTCPPort(np *networkingv1.NetworkPolicy, port int32) bool {
+	for _, rule := range np.Spec.Egress {
+		for _, p := range rule.Ports {
+			if p.Port != nil && p.Port.IntVal == port && (p.Protocol == nil || *p.Protocol == corev1.ProtocolTCP) {
+				return true
+			}
 		}
 	}
 	return false
