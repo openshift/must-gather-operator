@@ -71,7 +71,8 @@ func registerSFTPVerifierSpecs() {
 				},
 			}
 			Expect(nonAdminClient.Create(testCtx, secret)).To(Succeed())
-			ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(nonAdminClient.Delete(testCtx, secret)) })
+			// The ordered suite removes non-admin RBAC before the final deferred cleanup.
+			ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(adminClient.Delete(testCtx, secret)) })
 
 			server := startRetainingFixture(name, image, fixtureMode)
 			host := fmt.Sprintf("%s.%s.svc:%d", name, ns.Name, fixturePort)
@@ -95,7 +96,7 @@ func registerSFTPVerifierSpecs() {
 			}
 
 			mg := createMustGatherCR(name, ns.Name, serviceAccount, true, options)
-			ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(nonAdminClient.Delete(testCtx, mg)) })
+			ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(adminClient.Delete(testCtx, mg)) })
 			key := client.ObjectKeyFromObject(mg)
 			var job batchv1.Job
 			Eventually(func(g Gomega) {
@@ -240,7 +241,7 @@ func startRetainingFixture(name, image, mode string) *corev1.Pod {
 	}
 	server.Labels = map[string]string{"mg396-sftp-fixture": name}
 	Expect(nonAdminClient.Create(testCtx, server)).To(Succeed())
-	ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(nonAdminClient.Delete(testCtx, server)) })
+	ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(adminClient.Delete(testCtx, server)) })
 	service := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns.Name},
 		Spec: corev1.ServiceSpec{
@@ -277,7 +278,7 @@ func seedVerifierPVC(name, image string) {
 		},
 	}
 	Expect(nonAdminClient.Create(testCtx, pvc)).To(Succeed())
-	ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(nonAdminClient.Delete(testCtx, pvc)) })
+	ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(adminClient.Delete(testCtx, pvc)) })
 	seed := verifierPod(ns.Name, name+"-seed", image, "seed", "/bin/sh", "-c",
 		`umask 022; printf '%s' "$FIXTURE_CONTENT" > /fixture/b02-attempt`)
 	seed.Spec.Volumes = []corev1.Volume{{
@@ -286,7 +287,7 @@ func seedVerifierPVC(name, image string) {
 	seed.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "fixture", MountPath: "/fixture"}}
 	seed.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "FIXTURE_CONTENT", Value: sourceFixtureContent}}
 	Expect(nonAdminClient.Create(testCtx, seed)).To(Succeed())
-	ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(nonAdminClient.Delete(testCtx, seed)) })
+	ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(adminClient.Delete(testCtx, seed)) })
 	Expect(waitForVerifierPod(seed)).To(Equal(corev1.PodSucceeded), "source PVC fixture must be populated")
 }
 
@@ -327,7 +328,7 @@ func verifyRetainedArtifact(name, image, host, remote, member, content string, j
 		}
 	}
 	Expect(nonAdminClient.Create(testCtx, pod)).To(Succeed())
-	ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(nonAdminClient.Delete(testCtx, pod)) })
+	ginkgo.DeferCleanup(func() error { return client.IgnoreNotFound(adminClient.Delete(testCtx, pod)) })
 	phase := waitForVerifierPod(pod)
 	Expect(pod.Status.ContainerStatuses).To(HaveLen(1))
 	imageID := pod.Status.ContainerStatuses[0].ImageID
