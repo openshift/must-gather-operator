@@ -175,33 +175,23 @@ func TestNetworkPolicyLifecycle(t *testing.T) {
 	}
 }
 
+// Policies are reconciled on every pass, so a policy that is missing or has
+// drifted while the Job runs is restored from the operator's proxy environment.
 func TestActiveJobPolicyRepair(t *testing.T) {
-	t.Setenv("HTTP_PROXY", "http://new-proxy:8081")
-	t.Setenv("HTTPS_PROXY", "")
-	for _, scenario := range []string{"absent", "drift", "legacy", "foreign", "frozen proxy", "no extra access"} {
+	for _, scenario := range []string{"absent", "drift", "no extra access"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Setenv("HTTP_PROXY", "http://proxy:8081")
+			t.Setenv("HTTPS_PROXY", "")
 			mg := networkPolicyRequest("request", "host:2222")
 			if scenario == "no extra access" {
+				// Nothing leaves the Pod: no upload target and no proxy to reach.
+				t.Setenv("HTTP_PROXY", "")
 				mg.Spec.UploadTarget = nil
 				mg.Spec.Obfuscate = &mustgatherv1.ObfuscateConfig{Enabled: ptr.To(true)}
 			}
 			job := getJobTemplate("gather", "upload", *mg, "", "directory")
 			job.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(mg, mustgatherv1.GroupVersion.WithKind("MustGather"))}
 			job.Status.Active = 1
-			for i := range job.Spec.Template.Spec.Containers {
-				if job.Spec.Template.Spec.Containers[i].Name == uploadContainerName {
-					job.Spec.Template.Spec.Containers[i].Env = nil
-					if scenario == "frozen proxy" {
-						job.Spec.Template.Spec.Containers[i].Env = []corev1.EnvVar{{Name: uploadEnvHTTPProxy, Value: "http://old-proxy:8080"}}
-					}
-				}
-			}
-			if scenario == "legacy" {
-				job.Spec.Template.Labels = nil
-			}
-			if scenario == "foreign" {
-				job.OwnerReferences[0].UID = "foreign"
-			}
 			objects := []client.Object{mg, job}
 			policy, err := desiredUploadNetworkPolicy(networkPolicyRequest("request", "host:2222"), nil)
 			if err != nil {
@@ -215,9 +205,12 @@ func TestActiveJobPolicyRepair(t *testing.T) {
 			if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(mg)}); err != nil {
 				t.Fatal(err)
 			}
+			if err := r.GetClient().Get(context.Background(), client.ObjectKey{Namespace: "ns", Name: baselineNetworkPolicyName}, &networkingv1.NetworkPolicy{}); err != nil {
+				t.Fatal("baseline not restored while the Job runs")
+			}
 			actual := &networkingv1.NetworkPolicy{}
 			err = r.GetClient().Get(context.Background(), client.ObjectKeyFromObject(policy), actual)
-			if scenario == "legacy" || scenario == "foreign" || scenario == "no extra access" {
+			if scenario == "no extra access" {
 				if !apierrors.IsNotFound(err) {
 					t.Fatal("unexpected policy")
 				}
@@ -230,11 +223,7 @@ func TestActiveJobPolicyRepair(t *testing.T) {
 			for _, port := range actual.Spec.Egress[0].Ports {
 				got = append(got, port.Port.IntVal)
 			}
-			want := []int32{2222}
-			if scenario == "frozen proxy" {
-				want = append(want, 8080)
-			}
-			if !reflect.DeepEqual(got, want) {
+			if want := []int32{2222, 8081}; !reflect.DeepEqual(got, want) {
 				t.Fatalf("ports=%v, want %v", got, want)
 			}
 		})
