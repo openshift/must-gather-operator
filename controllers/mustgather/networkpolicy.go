@@ -13,7 +13,6 @@ import (
 
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
 	"github.com/operator-framework/operator-lib/proxy"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -190,10 +189,6 @@ func (r *MustGatherReconciler) ensureUploadNetworkPolicy(ctx context.Context, in
 	return nil
 }
 
-func uploadPolicyFromEnvironment(instance *mustgatherv1.MustGather) (*networkingv1.NetworkPolicy, error) {
-	return desiredUploadNetworkPolicy(instance, proxy.ReadProxyVarsFromEnv())
-}
-
 func (r *MustGatherReconciler) cleanupUploadNetworkPolicy(ctx context.Context, instance *mustgatherv1.MustGather) error {
 	policy := &networkingv1.NetworkPolicy{}
 	key := client.ObjectKey{Namespace: instance.Namespace, Name: uploadNetworkPolicyName(instance.Name)}
@@ -213,31 +208,13 @@ func (r *MustGatherReconciler) cleanupUploadNetworkPolicy(ctx context.Context, i
 	return nil
 }
 
-func (r *MustGatherReconciler) reconcileActiveJobPolicies(ctx context.Context, instance *mustgatherv1.MustGather, job *batchv1.Job) error {
-	if !metav1.IsControlledBy(job, instance) || job.Spec.Template.Labels[networkPolicyLabel] != "default" ||
-		job.Spec.Template.Labels[jobNetworkPolicyLabel] != networkPolicyIdentity(instance.Name) {
-		// Old or foreign Jobs must not be relabeled or retroactively isolated.
-		return nil
-	}
-	env := proxy.ReadProxyVarsFromEnv()
-	for _, container := range job.Spec.Template.Spec.Containers {
-		if container.Name != uploadContainerName {
-			continue
-		}
-		// A running upload uses the environment frozen into its Pod template,
-		// even if the operator's proxy configuration has since changed.
-		env = nil
-		for _, v := range container.Env {
-			switch v.Name {
-			case uploadEnvHTTPProxy:
-				env = append(env, corev1.EnvVar{Name: "HTTP_PROXY", Value: v.Value})
-			case uploadEnvHTTPSProxy:
-				env = append(env, corev1.EnvVar{Name: "HTTPS_PROXY", Value: v.Value})
-			}
-		}
-		break
-	}
-	desired, err := desiredUploadNetworkPolicy(instance, env)
+// reconcileNetworkPolicies brings the namespace baseline policy and this
+// request's upload policy to their desired state from the operator's proxy
+// environment. It runs on every reconcile, before the Job is looked up, so a
+// policy deleted or edited mid-collection is repaired rather than left missing
+// for the rest of the collection.
+func (r *MustGatherReconciler) reconcileNetworkPolicies(ctx context.Context, instance *mustgatherv1.MustGather) error {
+	desired, err := desiredUploadNetworkPolicy(instance, proxy.ReadProxyVarsFromEnv())
 	if err != nil {
 		return err
 	}

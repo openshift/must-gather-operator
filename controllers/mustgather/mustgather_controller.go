@@ -211,6 +211,16 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		}
 	}
 
+	// Network policies are reconciled on every pass, not only before the Job is
+	// created, so that a policy deleted or edited while the gather pods run is
+	// repaired rather than left missing for the rest of the collection.
+	if err := r.reconcileNetworkPolicies(ctx, instance); err != nil {
+		if goerror.Is(err, errSFTPPolicyInput) {
+			return r.setValidationFailureStatus(ctx, reqLogger, instance, ProtocolSFTP, err)
+		}
+		return r.ManageError(ctx, instance, err)
+	}
+
 	existingJob := &batchv1.Job{}
 	err = r.GetClient().Get(ctx, types.NamespacedName{
 		Name:      instance.Name,
@@ -227,13 +237,6 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		}
 
 		// Job not found — build the template and validate before creating
-		uploadPolicy, err := uploadPolicyFromEnvironment(instance)
-		if err != nil {
-			if goerror.Is(err, errSFTPPolicyInput) {
-				return r.setValidationFailureStatus(ctx, reqLogger, instance, ProtocolSFTP, err)
-			}
-			return r.ManageError(ctx, instance, err)
-		}
 		job, err := r.getJobFromInstance(ctx, reqLogger, instance)
 		if err != nil {
 			if goerror.Is(err, errImageValidation) {
@@ -309,13 +312,6 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			reqLogger.Info("SFTP credentials validated successfully")
 		}
 
-		if err := r.ensureBaselineNetworkPolicy(ctx, instance.Namespace); err != nil {
-			return r.ManageError(ctx, instance, err)
-		}
-		if err := r.ensureUploadNetworkPolicy(ctx, instance, uploadPolicy); err != nil {
-			return r.ManageError(ctx, instance, err)
-		}
-
 		// job is not there, create it.
 		err = r.CreateResourceIfNotExists(ctx, instance, instance.Namespace, job)
 		if err != nil {
@@ -353,9 +349,6 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 	// 1. the mustgather instance was updated, which we don't support and we are going to ignore
 	// 2. the job was updated, probably the status piece. we should the update the status of the instance, not supported yet.
 
-	if err := r.reconcileActiveJobPolicies(ctx, instance, existingJob); err != nil {
-		return r.ManageError(ctx, instance, err)
-	}
 	return r.updateStatus(ctx, instance, existingJob)
 
 }
