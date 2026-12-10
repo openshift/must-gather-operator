@@ -2,10 +2,15 @@ package mustgather
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
 	"github.com/redhat-cop/operator-utils/pkg/util"
 	batchv1 "k8s.io/api/batch/v1"
@@ -98,6 +103,80 @@ func getTrustedCAConfigMap(t *testing.T, cl client.Client, namespace string) *co
 		t.Fatalf("get trusted CA ConfigMap in %s: %v", namespace, err)
 	}
 	return cm
+}
+
+func TestTrustedCAUpgradeFromBinarySource(t *testing.T) {
+	tlsFixture := httptest.NewTLSServer(http.NotFoundHandler())
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsFixture.Certificate().Raw})
+	tlsFixture.Close()
+	mustGather := testMustGather("mg-upgrade", testCRNamespace, types.UID("mg-upgrade-uid"))
+	source := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: testTrustedCAConfigMap, Namespace: testOperatorNamespace},
+		BinaryData: map[string][]byte{trustedCABundleKey: ca},
+	}
+	localBundle := string(ca) + "\n"
+	emptyLocalBundle := ""
+	for _, tc := range []struct {
+		name           string
+		copyExists     bool
+		inject         bool
+		localBundle    *string
+		wantBundle     string
+		wantReady      bool
+		wantDiagnostic bool
+	}{
+		{name: "fresh copy includes binary bundle", wantBundle: string(ca), wantReady: true},
+		{name: "older static copy with unknown origin", copyExists: true, wantReady: true, wantDiagnostic: true},
+		{name: "injection managed copy waits", copyExists: true, inject: true},
+		{name: "existing local bundle is preserved", copyExists: true, localBundle: &localBundle, wantBundle: localBundle, wantReady: true},
+		{name: "explicit empty local bundle is preserved", copyExists: true, localBundle: &emptyLocalBundle, wantReady: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			existing := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: testTrustedCAConfigMap, Namespace: testCRNamespace,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: mustGather.APIVersion, Kind: mustGather.Kind, Name: mustGather.Name, UID: mustGather.UID,
+					}},
+				},
+				Data:       map[string]string{"local.txt": "local data"},
+				BinaryData: map[string][]byte{"local.bin": {0x01}},
+			}
+			if tc.inject {
+				existing.Labels = map[string]string{trustedCAInjectionLabel: "true"}
+			}
+			if tc.localBundle != nil {
+				existing.Data[trustedCABundleKey] = *tc.localBundle
+			}
+			objects := []client.Object{source.DeepCopy()}
+			if tc.copyExists {
+				objects = append(objects, existing.DeepCopy())
+			}
+			r := newTrustedCAReconciler(t, objects, interceptClient{})
+			var logs strings.Builder
+			logger := funcr.New(func(_, args string) { logs.WriteString(args) }, funcr.Options{})
+			for range 2 {
+				if err := r.ensureTrustedCAConfigMap(t.Context(), logger, mustGather); err != nil {
+					t.Fatal(err)
+				}
+				bundle, ready, err := r.sftpCAForPreflight(t.Context(), logger, testCRNamespace)
+				if err != nil || ready != tc.wantReady || string(bundle) != tc.wantBundle || (bundle != nil) != tc.wantReady {
+					t.Fatalf("unexpected effective CA result: has bundle %t, ready %t, err %v", bundle != nil, ready, err)
+				}
+			}
+			if diagnostic := strings.Contains(logs.String(), "verified PEM bundle"); diagnostic != tc.wantDiagnostic {
+				t.Fatalf("unexpected CA diagnostic: %s", logs.String())
+			}
+			if tc.wantDiagnostic && (!strings.Contains(logs.String(), testCRNamespace) ||
+				!strings.Contains(logs.String(), testTrustedCAConfigMap) || !strings.Contains(logs.String(), trustedCABundleKey)) {
+				t.Fatalf("CA diagnostic omitted the namespace, ConfigMap, or key: %s", logs.String())
+			}
+			updated := getTrustedCAConfigMap(t, r.GetClient(), testCRNamespace)
+			if tc.copyExists && (!reflect.DeepEqual(updated.Data, existing.Data) || !reflect.DeepEqual(updated.BinaryData, existing.BinaryData)) {
+				t.Fatal("operator changed a pre-existing namespace ConfigMap's payload")
+			}
+		})
+	}
 }
 
 func TestEnsureTrustedCAConfigMap(t *testing.T) {

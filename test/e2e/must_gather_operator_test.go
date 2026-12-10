@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
-	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -32,6 +31,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -144,6 +144,7 @@ func init() {
 	utilruntime.Must(mustgatherv1alpha1.AddToScheme(testScheme))
 	utilruntime.Must(appsv1.AddToScheme(testScheme))
 	utilruntime.Must(corev1.AddToScheme(testScheme))
+	utilruntime.Must(discoveryv1.AddToScheme(testScheme))
 	utilruntime.Must(rbacv1.AddToScheme(testScheme))
 	utilruntime.Must(batchv1.AddToScheme(testScheme))
 	utilruntime.Must(imagev1.AddToScheme(testScheme))
@@ -217,6 +218,8 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 	})
 
 	// Test Cases
+
+	registerSFTPVerifierSpecs()
 
 	ginkgo.Context("Non-Admin User Operations", func() {
 		var mustGatherName string
@@ -1404,20 +1407,8 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 			}).WithTimeout(5*time.Minute).WithPolling(10*time.Second).Should(BeTrue(),
 				"Job should complete successfully")
 
-			ginkgo.By("Verifying file was uploaded to SFTP server at the correct path for external user")
-
-			// For external users (internal_user=false), the file should be uploaded directly to: <caseid>_<filename>.tar.gz
-			found, sftpLogs, err := verifySFTPUpload(ns.Name, caseManagementSecretNameValid, prodHostName, caseID, false)
-			if err != nil {
-				ginkgo.GinkgoWriter.Printf("SFTP verification error: %v\n", err)
-			}
-			ginkgo.GinkgoWriter.Printf("SFTP directory listing:\n%s\n", sftpLogs)
-
-			Expect(found).To(BeTrue(),
-				"File with caseID %s should exist on SFTP server in external user path (<caseid>_must-gather-*.tar.gz)", caseID)
-
-			ginkgo.GinkgoWriter.Println("SFTP upload functionality verified for external user (internal_user=false)")
-			ginkgo.GinkgoWriter.Printf("Verified upload path format: %s_<filename>.tar.gz (no username prefix)\n", caseID)
+			ginkgo.By("Verifying acknowledged SFTP upload from the successful Pod")
+			expectLiveUploadAcknowledged(job, mustGatherCR, caseID)
 
 			ginkgo.By("Verifying MustGather CR status is updated after Job completion")
 			Eventually(func(g Gomega) {
@@ -1428,8 +1419,7 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 				g.Expect(err).NotTo(HaveOccurred(), "Should fetch MustGather CR")
 				g.Expect(fetchedMG.Status).NotTo(BeNil(), "Status should be set after completion")
 				g.Expect(ptr.Deref(fetchedMG.Status.Completed, false)).To(BeTrue(), "MustGather should be marked as completed")
-				g.Expect(ptr.Deref(fetchedMG.Status.Status, "")).To(Or(Equal("Completed"), Equal("Failed")),
-					"Status should be Completed or Failed")
+				g.Expect(ptr.Deref(fetchedMG.Status.Status, "")).To(Equal("Completed"))
 				g.Expect(ptr.Deref(fetchedMG.Status.Reason, "")).NotTo(BeEmpty(), "Reason should be set")
 			}).WithTimeout(30*time.Second).WithPolling(2*time.Second).Should(Succeed(),
 				"MustGather status should be updated after completion")
@@ -2017,15 +2007,8 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 			}).WithTimeout(5*time.Minute).WithPolling(10*time.Second).Should(BeTrue(),
 				"Job should complete successfully through proxy")
 
-			ginkgo.By("Verifying file was uploaded to SFTP server for external user through proxy")
-			found, sftpLogs, err := verifySFTPUpload(ns.Name, caseManagementSecretNameValid, prodHostName, caseID, false)
-			if err != nil {
-				ginkgo.GinkgoWriter.Printf("SFTP verification error: %v\n", err)
-			}
-			ginkgo.GinkgoWriter.Printf("SFTP directory listing:\n%s\n", sftpLogs)
-
-			Expect(found).To(BeTrue(),
-				"File with caseID %s should exist on SFTP server (external user path, uploaded through proxy)", caseID)
+			ginkgo.By("Verifying acknowledged SFTP upload from the successful Pod")
+			expectLiveUploadAcknowledged(job, mustGatherCR, caseID)
 
 			ginkgo.By("Verifying MustGather CR status is updated after proxy upload completion")
 			fetchedMG := &mustgatherv1.MustGather{}
@@ -2037,8 +2020,7 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 				g.Expect(err).NotTo(HaveOccurred(), "Should fetch MustGather CR")
 				g.Expect(fetchedMG.Status).NotTo(BeNil(), "Status should be set after completion")
 				g.Expect(ptr.Deref(fetchedMG.Status.Completed, false)).To(BeTrue(), "MustGather should be marked as completed")
-				g.Expect(ptr.Deref(fetchedMG.Status.Status, "")).To(Or(Equal("Completed"), Equal("Failed")),
-					"Status should be Completed or Failed")
+				g.Expect(ptr.Deref(fetchedMG.Status.Status, "")).To(Equal("Completed"))
 				g.Expect(ptr.Deref(fetchedMG.Status.Reason, "")).NotTo(BeEmpty(), "Reason should be set")
 			}).WithTimeout(30*time.Second).WithPolling(2*time.Second).Should(Succeed(),
 				"MustGather status should be updated after proxy upload completion")
@@ -4306,14 +4288,8 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 			}).WithTimeout(5*time.Minute).WithPolling(10*time.Second).Should(BeTrue(),
 				"Job should complete successfully")
 
-			ginkgo.By("Verifying file was uploaded to SFTP server")
-			found, sftpLogs, err := verifySFTPUpload(ns.Name, caseManagementSecretNameValid, prodHostName, caseID, false)
-			if err != nil {
-				ginkgo.GinkgoWriter.Printf("SFTP verification error: %v\n", err)
-			}
-			ginkgo.GinkgoWriter.Printf("SFTP directory listing:\n%s\n", sftpLogs)
-			Expect(found).To(BeTrue(),
-				"File with caseID %s should exist on SFTP server for v1alpha1-created CR", caseID)
+			ginkgo.By("Verifying acknowledged SFTP upload from the successful Pod")
+			expectLiveUploadAcknowledged(job, mgAlpha, caseID)
 
 			ginkgo.By("Verifying MustGather CR status via v1alpha1 API")
 			fetchedAlpha := &mustgatherv1alpha1.MustGather{}
@@ -5154,194 +5130,6 @@ func getContainerLogs(namespace, podName, containerName string) (string, error) 
 		return "", err
 	}
 	return buf.String(), nil
-}
-
-// verifySFTPUpload connects to the SFTP server and verifies a file with caseID exists.
-// Path: internal users → username/<caseid>_*.tar.gz,
-// external users → <caseid>_*.tar.gz
-func verifySFTPUpload(namespace, secretName, host, caseID string, internalUser bool) (bool, string, error) {
-	verifyPodName := fmt.Sprintf("sftp-verify-%d", time.Now().UnixNano())
-
-	// Internal users upload to $SFTP_USERNAME/<caseid>_<file>, so list that directory.
-	// External users upload directly to the root directory.
-	sftpListCommand := "ls -la"
-	if internalUser {
-		sftpListCommand = "ls -la $SFTP_USERNAME"
-	}
-
-	sftpHost := host
-	if net.ParseIP(host) != nil && strings.Contains(host, ":") {
-		sftpHost = "[" + host + "]"
-	}
-
-	sftpCommand := fmt.Sprintf(`
-		mkdir -p /tmp/.ssh
-		touch /tmp/.ssh/known_hosts
-		chmod 700 /tmp/.ssh
-		chmod 600 /tmp/.ssh/known_hosts
-		echo "Listing files on SFTP server..."
-		echo "Internal user mode: %v"
-
-		# Build proxy config if proxy env vars are set
-		SSH_CONFIG="/tmp/.ssh/config"
-		echo "Host *" > ${SSH_CONFIG}
-		echo "  BatchMode no" >> ${SSH_CONFIG}
-		echo "  StrictHostKeyChecking no" >> ${SSH_CONFIG}
-		echo "  UserKnownHostsFile /tmp/.ssh/known_hosts" >> ${SSH_CONFIG}
-
-		if [ -n "${http_proxy}" ] || [ -n "${https_proxy}" ]; then
-		  PROXY_URL="${https_proxy:-${http_proxy}}"
-		  PROXY_NO_PROTOCOL=$(echo "${PROXY_URL}" | sed -E 's|^https?://||')
-		  if echo "${PROXY_NO_PROTOCOL}" | grep -q '@'; then
-		    PROXY_AUTH=$(echo "${PROXY_NO_PROTOCOL}" | sed -E 's|^([^@]+)@.*|\1|')
-		    PROXY_USER=$(echo "${PROXY_AUTH}" | cut -d: -f1)
-		    PROXY_PASSWORD=$(echo "${PROXY_AUTH}" | cut -d: -f2)
-		    PROXY_HOST_PORT=$(echo "${PROXY_NO_PROTOCOL}" | sed -E 's|^[^@]+@([^/]+).*|\1|')
-		  else
-		    PROXY_HOST_PORT=$(echo "${PROXY_NO_PROTOCOL}" | sed -E 's|^([^/]+).*|\1|')
-		    PROXY_USER=""
-		    PROXY_PASSWORD=""
-		  fi
-		  if [ -n "${PROXY_HOST_PORT}" ]; then
-		    if echo "${PROXY_URL}" | grep -q '^https://'; then
-		      export PROXY_HOST_PORT PROXY_USER PROXY_PASSWORD
-		      echo "  ProxyCommand https-proxy-connect-util %%h %%p" >> ${SSH_CONFIG}
-		    else
-		      if [ -n "${PROXY_USER}" ] && [ -n "${PROXY_PASSWORD}" ]; then
-		        echo "  ProxyCommand nc --proxy ${PROXY_HOST_PORT} --proxy-auth ${PROXY_USER}:${PROXY_PASSWORD} --proxy-type http %%h %%p" >> ${SSH_CONFIG}
-		      else
-		        echo "  ProxyCommand nc --proxy ${PROXY_HOST_PORT} --proxy-type http %%h %%p" >> ${SSH_CONFIG}
-		      fi
-		    fi
-		    echo "Using proxy: ${PROXY_HOST_PORT}"
-		  fi
-		fi
-		chmod 600 ${SSH_CONFIG}
-		sed 's/--proxy-auth [^ ]*/--proxy-auth REDACTED/' ${SSH_CONFIG}
-
-		sshpass -e sftp -F ${SSH_CONFIG} $SFTP_USERNAME@%s << EOF
-%s
-bye
-EOF
-	`, internalUser, sftpHost, sftpListCommand)
-
-	// Read proxy env vars from the operator deployment to pass to the verification pod
-	httpProxy, httpsProxy, noProxy, _ := getOperatorProxyEnvVars()
-
-	verifyPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      verifyPodName,
-			Namespace: namespace,
-		},
-		Spec: corev1.PodSpec{
-			RestartPolicy:      corev1.RestartPolicyNever,
-			ServiceAccountName: serviceAccount,
-			SecurityContext: &corev1.PodSecurityContext{
-				RunAsNonRoot: func() *bool { b := true; return &b }(),
-				SeccompProfile: &corev1.SeccompProfile{
-					Type: corev1.SeccompProfileTypeRuntimeDefault,
-				},
-			},
-			Containers: []corev1.Container{
-				{
-					Name:    "sftp-verify",
-					Image:   operatorImage,
-					Command: []string{"/bin/bash", "-c", sftpCommand},
-					SecurityContext: &corev1.SecurityContext{
-						AllowPrivilegeEscalation: func() *bool { b := false; return &b }(),
-						Capabilities: &corev1.Capabilities{
-							Drop: []corev1.Capability{"ALL"},
-						},
-						RunAsNonRoot: func() *bool { b := true; return &b }(),
-					},
-					Env: buildVerifyPodEnvVars(secretName, httpProxy, httpsProxy, noProxy),
-				},
-			},
-		},
-	}
-
-	// Create the verification pod
-	if err := nonAdminClient.Create(testCtx, verifyPod); err != nil {
-		return false, "", fmt.Errorf("failed to create verification pod: %w", err)
-	}
-
-	// Wait for pod to complete
-	var podPhase corev1.PodPhase
-	Eventually(func() corev1.PodPhase {
-		pod := &corev1.Pod{}
-		if err := nonAdminClient.Get(testCtx, client.ObjectKey{
-			Name:      verifyPodName,
-			Namespace: namespace,
-		}, pod); err != nil {
-			return corev1.PodUnknown
-		}
-		podPhase = pod.Status.Phase
-
-		// Log debugging info if pod is stuck in Pending
-		if podPhase == corev1.PodPending {
-			ginkgo.GinkgoWriter.Printf("Verification pod %s is Pending. Conditions: %+v\n", verifyPodName, pod.Status.Conditions)
-			for _, cs := range pod.Status.ContainerStatuses {
-				if cs.State.Waiting != nil {
-					ginkgo.GinkgoWriter.Printf("Container %s waiting: %s - %s\n", cs.Name, cs.State.Waiting.Reason, cs.State.Waiting.Message)
-				}
-			}
-		}
-
-		return podPhase
-	}).WithTimeout(3*time.Minute).WithPolling(5*time.Second).Should(
-		Or(Equal(corev1.PodSucceeded), Equal(corev1.PodFailed)),
-		"Verification pod should complete")
-
-	// Get logs from verification pod
-	logs, err := getContainerLogs(namespace, verifyPodName, "sftp-verify")
-	if err != nil {
-		// Cleanup pod
-		_ = nonAdminClient.Delete(testCtx, verifyPod)
-		return false, "", fmt.Errorf("failed to get verification pod logs: %w", err)
-	}
-
-	// Cleanup pod
-	_ = nonAdminClient.Delete(testCtx, verifyPod)
-
-	// Check if the file with caseID exists in the listing.
-	// File format: <caseID>_must-gather-<timestamp>.tar.gz
-	filePattern := fmt.Sprintf("%s_must-gather", caseID)
-	found := strings.Contains(logs, filePattern)
-
-	return found, logs, nil
-}
-
-func buildVerifyPodEnvVars(secretName, httpProxy, httpsProxy, noProxy string) []corev1.EnvVar {
-	envVars := []corev1.EnvVar{
-		{
-			Name: "SFTP_USERNAME",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					Key:                  "username",
-					LocalObjectReference: corev1.LocalObjectReference{Name: secretName},
-				},
-			},
-		},
-		{
-			Name: "SSHPASS",
-			ValueFrom: &corev1.EnvVarSource{
-				SecretKeyRef: &corev1.SecretKeySelector{
-					Key:                  "password",
-					LocalObjectReference: corev1.LocalObjectReference{Name: secretName},
-				},
-			},
-		},
-	}
-	if httpProxy != "" {
-		envVars = append(envVars, corev1.EnvVar{Name: "http_proxy", Value: httpProxy})
-	}
-	if httpsProxy != "" {
-		envVars = append(envVars, corev1.EnvVar{Name: "https_proxy", Value: httpsProxy})
-	}
-	if noProxy != "" {
-		envVars = append(envVars, corev1.EnvVar{Name: "no_proxy", Value: noProxy})
-	}
-	return envVars
 }
 
 func getOperatorProxyEnvVars() (httpProxy, httpsProxy, noProxy string, hasProxy bool) {

@@ -1,33 +1,37 @@
 # Design: SFTP validation and upload
 
-**Modules**: `controllers/mustgather/validation.go`, `build/bin/upload`, `build/bin/https-proxy-connect-util`
+**Modules**: `controllers/mustgather/validation.go`, `pkg/mustgatherutil/upload.go`, `pkg/sftptransport/`
 
 ## Preconditions
 
 - Upload runs only when the Job template added the upload container (`uploadTarget` or obfuscation).
 - When `uploadTarget` is SFTP, its Secret keys `username` and `password` are non-empty. The controller tests connectivity before creating the Job.
-- For gather+upload Jobs, gather has finished — signaled by the completion marker or by the gather PID disappearing from `/proc` — and the success marker exists before `/usr/local/bin/upload` runs (see [job-template.md](job-template.md)). Gather or timeout failures skip both obfuscation and SFTP upload. Obfuscate-source Jobs skip gather; upload reads the source PVC with `uploadCommandDirect` (no wait, no markers).
+- Gather Jobs require the success marker before they execute `must-gather-operator upload`. A completion marker or disappearance of the observed gather PID stops the wait. Source-PVC Jobs invoke Go directly and mount their input read-only. [Job template](job-template.md)
 - Proxy env vars, if any, are the operator's `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`, forwarded as lowercase `http_proxy` / `https_proxy` / `no_proxy` on the container.
 
 ## Invariants
 
-- Credentials never appear on process command lines. Validation uses the SSH library; the script uses `sshpass -e` and `SSHPASS`.
-- Validation error paths close the TCP connection or proxy response body and ignore `Close` errors so they do not mask the primary dial or CONNECT failure.
-- Host key checking is disabled on both paths (`InsecureIgnoreHostKey` / `StrictHostKeyChecking=no`, `#nosec G106`). The configured target defaults to `sftp.access.redhat.com`.
-- Validation retries at most `MaxSFTPValidationRetries` (3) and only on transient errors (deadline, cancel, net timeout). Auth failure, connection refused, and DNS errors fail immediately.
-- `classifySFTPError` maps dial/handshake failures to fixed user-facing messages. Detailed errors stay in operator logs, not CR status.
-- HTTP proxy: Go validation opens a CONNECT tunnel on raw TCP (default ports 3128/3129). The `https` proxy scheme only changes the default port; CONNECT itself is not TLS. The upload script uses `nc --proxy` for HTTP and `socat` plus `https-proxy-connect-util` for HTTPS.
+- The controller and uploader use the same Go SFTP transport. Both honor proxy exclusions, verified HTTPS CONNECT, and Basic or policy-permitted Digest authentication. Preflight reads configured trust from the effective ConfigMap. The uploader reads the mounted bundle with `--trusted-ca-bundle`. System roots apply when a bundle is unconfigured.
+- SFTP Jobs with configured trust wait for an injection-managed bundle to become available, including direct and `NO_PROXY` routes. Preflight and upload use the effective bundle in the MustGather namespace.
+- The configured target defaults to `sftp.access.redhat.com`. Both callers preserve the existing SSH host-key policy (`InsecureIgnoreHostKey`).
+- Preflight retries at most `MaxSFTPValidationRetries` (3) and only on deadline or network timeout. Cancellation stops preflight without a terminal status. Credentials stay out of command lines and logs, and CR failures retain their sanitized status.
+- The command invokes obfuscation as a child process and saves its output to the workspace and cleaned archive tree. Obfuscation-only with all SFTP credentials absent finishes locally.
+- The local tar.gz is finalized before upload. Every byte must be acknowledged and the remote file must close successfully before the command reports success and deletes the local archive. A transfer failure retains the finalized archive for the lifetime of the workspace.
 - Internal Red Hat users prefix the remote path with `${username}/`; external users do not.
-- Package-level function variables (`sftpDialFunc`, `netDialFunc`, …) are the test seams. Production code must go through them so unit tests can intercept I/O.
+- Controller tests replace `sftpDialFunc`. Transport tests use the internal connector’s dial and SSH handshake functions to exercise setup and cleanup.
 
 ## Rationale
 
 - Pre-flight SFTP checks were chosen instead of failing only after a long gather: bad credentials or an unreachable host should fail the CR before cluster-wide collection starts.
 - Skipping host-key verification matches the managed endpoint's key rotation. Compensating controls: encrypted SSH, CEL-frozen host/secret *names*, and credential checks before Job create. Restore verification if Red Hat publishes a stable host key.
 - Sanitized status errors avoid leaking proxy URLs, usernames, or dial details into `oc get mustgather -o yaml`.
-- Dual proxy implementations (Go for validation, shell for upload) exist because gather+upload run in different images; both must honor the same env vars and basic auth.
+- A shared connection policy keeps the proxy and trust rules consistent between preflight and upload. Separate local archive creation allows failures to be inspected while the workspace exists.
+
+## Upgrade guidance
+
+Older operator versions copied only ConfigMap `data` across namespaces. When the source stored the bundle in `binaryData`, an existing copy can lack `ca-bundle.crt`. For a static ConfigMap, inspect the effective ConfigMap named by `--trusted-ca-configmap` in the MustGather namespace. If its bundle is missing, have the cluster administrator add the verified PEM to `data.ca-bundle.crt` or `binaryData.ca-bundle.crt`. Submit a new MustGather if the previous request already completed with a failure. Injection-managed ConfigMaps get their bundle through CA injection.
 
 ## Trade-offs
 
-- `StrictHostKeyChecking=no` is an accepted MITM residual on the SFTP control connection, documented rather than treated as an accident.
-- No backoff sleep between validation retries: the 5s SSH dial timeout is the pacing. Persistent timeouts still cost ~15s before the CR is marked failed.
+- Disabled host-key checks leave a residual risk on the SFTP connection. The HTTPS proxy verifies its certificate and hostname separately.
+- Preflight retains the five-second TCP dial limit and existing retry policy. Upload follows the command context and uses bounded concurrent writes.

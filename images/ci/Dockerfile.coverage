@@ -9,7 +9,7 @@ WORKDIR $SRC_DIR
 
 COPY . .
 
-RUN go build -cover -covermode=count -coverpkg=./... \
+RUN CGO_ENABLED=1 go build -tags=fips_enabled -cover -covermode=count -coverpkg=./... \
 	-o must-gather-operator .
 
 FROM registry.access.redhat.com/ubi9/ubi-minimal:9.7-1771346502

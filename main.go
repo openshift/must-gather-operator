@@ -91,8 +91,13 @@ func init() {
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "obfuscate" {
-		os.Exit(mustgatherutil.RunObfuscate(os.Args[2:]))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "obfuscate":
+			os.Exit(mustgatherutil.RunObfuscate(os.Args[2:]))
+		case "upload":
+			os.Exit(mustgatherutil.RunUpload(os.Args[2:]))
+		}
 	}
 
 	// var metricsAddr string
