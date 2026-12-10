@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+from secrets import token_hex
 import socket
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote
 
 
 SPEC = importlib.util.spec_from_file_location("sftp_verify", Path(__file__).with_name("sftp-verify.py"))
@@ -26,13 +28,16 @@ SPEC.loader.exec_module(verifier)
 
 class TransportTest(unittest.TestCase):
     def test_proxy_selection_and_exclusions(self):
+        # Generate synthetic userinfo for this offline parser fixture.
+        username = f"fixture-{token_hex(6)}@example.test"
+        password = f"fixture-{token_hex(8)}:%20"
         env = {
-            "HTTPS_PROXY": "https://user%40fixture:p%40%3A%2520@proxy.fixture.test",
+            "HTTPS_PROXY": f"https://{quote(username, safe='')}:{quote(password, safe='')}@proxy.fixture.test",
             "https_proxy": "http://wrong.fixture.test",
             "HTTP_PROXY": "ignored.fixture.test",
             "NO_PROXY": ".internal.test:2222,192.0.2.0/24,2001:db8::/32",
         }
-        expected = verifier.Proxy("https", "proxy.fixture.test", 3129, ("user@fixture", "p@:%20"))
+        expected = verifier.Proxy("https", "proxy.fixture.test", 3129, (username, password))
         self.assertEqual(verifier.proxy_from_env("sftp.fixture.test", 22, env), expected)
         self.assertEqual(verifier.proxy_from_env("sftp.internal.test", 22, env), expected)
         self.assertEqual(verifier.proxy_from_env("internal.test", 2222, env), expected)
@@ -46,12 +51,16 @@ class TransportTest(unittest.TestCase):
             verifier.proxy_from_env("sftp.fixture.test", 22, {"HTTPS_PROXY": "socks5://proxy.fixture.test"})
 
     def test_proxy_userinfo_accepts_literal_sub_delimiters_and_checks_escapes(self):
-        url = "http://user!name:p%3A%2520@proxy.fixture.test:3128"
+        username = f"fixture!{token_hex(6)}"
+        password = f"fixture-{token_hex(8)}:%20"
+        encoded_user = quote(username, safe="!")
+        encoded_password = quote(password, safe="")
+        url = f"http://{encoded_user}:{encoded_password}@proxy.fixture.test:3128"
         proxy = verifier.proxy_from_env("sftp.fixture.test", 22, {"HTTPS_PROXY": url})
-        self.assertEqual(proxy.credentials, ("user!name", "p:%20"))
+        self.assertEqual(proxy.credentials, (username, password))
         self.assertEqual(
             verifier.proxy_auth(['Basic realm="fixture"'], proxy.credentials, "sftp.fixture.test:22", strict=True),
-            "Basic " + base64.b64encode(b"user!name:p:%20").decode(),
+            "Basic " + base64.b64encode(f"{username}:{password}".encode()).decode(),
         )
         for malformed in ("user:%XZ", "user:p%0a", "user:p:extra", "user@extra:p"):
             with self.subTest(userinfo=malformed):
