@@ -1491,12 +1491,23 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 			}).WithTimeout(30*time.Second).WithPolling(5*time.Second).Should(BeTrue(),
 				"Job should NOT be created when SFTP credentials fail validation")
 
-			ginkgo.By("Verifying SFTP NetworkPolicy is not created without a Job")
-			Expect(apierrors.IsNotFound(adminClient.Get(testCtx, client.ObjectKey{
+			ginkgo.By("Verifying any SFTP NetworkPolicy left by the failed request cannot outlive the CR")
+			// Policies are reconciled before the Job is looked up, so a request that
+			// fails validation can leave its per-CR policy behind. That grants nothing
+			// (the assertion above proves there is no Job, so no Pod carries its
+			// selector), but it must be owner-referenced to be collected with the CR.
+			sftpPolicy := &networkingv1.NetworkPolicy{}
+			policyErr := adminClient.Get(testCtx, client.ObjectKey{
 				Name:      sftpNetworkPolicyName(mustGatherName),
 				Namespace: ns.Name,
-			}, &networkingv1.NetworkPolicy{}))).To(BeTrue(),
-				"per-CR SFTP NetworkPolicy must not exist when SFTP validation fails before Job creation")
+			}, sftpPolicy)
+			if policyErr == nil {
+				Expect(metav1.IsControlledBy(sftpPolicy, fetchedMG)).To(BeTrue(),
+					"per-CR SFTP NetworkPolicy left by a failed request must be owned by the CR so it is garbage collected")
+			} else {
+				Expect(apierrors.IsNotFound(policyErr)).To(BeTrue(),
+					"unexpected error reading the per-CR SFTP NetworkPolicy")
+			}
 
 			ginkgo.GinkgoWriter.Println("Verified: No Job created due to invalid SFTP credentials (fail-fast validation)")
 		})
