@@ -226,6 +226,7 @@ spec:
                 - validatingadmissionpolicies
               resourceNames:
                 - block-mustgather-restricted-namespaces
+                - protect-must-gather-default-networkpolicy
               verbs:
                 - get
                 - list
@@ -244,6 +245,7 @@ spec:
                 - validatingadmissionpolicybindings
               resourceNames:
                 - block-mustgather-restricted-namespaces
+                - protect-must-gather-default-networkpolicy
               verbs:
                 - get
                 - list
