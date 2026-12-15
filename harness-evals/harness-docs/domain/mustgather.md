@@ -108,17 +108,23 @@ type Storage struct {
 
 ```go
 type MustGatherStatus struct {
-    Status     string             `json:"status,omitempty"`
-    LastUpdate metav1.Time        `json:"lastUpdate,omitempty"`
-    Reason     string             `json:"reason,omitempty"`
-    Conditions []metav1.Condition `json:"conditions,omitempty"`
-    Completed  bool               `json:"completed"`
+    Status             string                 `json:"status,omitempty"`
+    LastUpdate         metav1.Time            `json:"lastUpdate,omitempty"`
+    Reason             string                 `json:"reason,omitempty"`
+    Conditions         []metav1.Condition     `json:"conditions,omitempty"`
+    Completed          bool                   `json:"completed"`
+    ObservedGeneration *int64                 `json:"observedGeneration,omitempty"`
+    InheritsPolicy     *InheritedPolicyStatus `json:"inheritsPolicy,omitempty"`
 }
 ```
 
 Implements `ConditionsAware` interface via `GetConditions()`/`SetConditions()` (from `operator-utils`).
 
 Status subresource enabled via `+kubebuilder:subresource:status`. `Completed` is non-pointer, always serialized (`json:"completed"` without `omitempty`). Conditions use `patchStrategy:"merge"` with `patchMergeKey:"type"`. Controller uses `apimeta.SetStatusCondition`. New condition types should follow CamelCase naming.
+
+`observedGeneration` (`*int64`) is the MustGather generation the controller last reconciled. `inheritsPolicy` (`*InheritedPolicyStatus`) records the applied cluster-scoped `MustGatherPolicy`: `name`, and that policy's `observedGeneration`. Both fields are optional on `v1` and `v1alpha1`. They stay unset when no policy applies, and the reconciler does not write them yet.
+
+`MustGatherPolicy` is a separate cluster-scoped singleton (`metadata.name` must be `cluster`) served only as `operator.openshift.io/v1alpha1`. Its spec is `uploadTargets` only (`allowedTypes` plus `sftp.allowedHosts`). It has no status. See `docs/design/mustgather-policy.md`.
 
 ### Condition Types
 

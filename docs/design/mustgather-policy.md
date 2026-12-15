@@ -1,29 +1,36 @@
 # Design: MustGatherPolicy
 
-**Module**: `api/v1/mustgatherpolicy_types.go`
+**Module**: `api/v1alpha1/mustgatherpolicy_types.go`
 **Enhancement**: [must-gather-operator-policy](https://github.com/openshift/enhancements/pull/2094)
 
 ## Preconditions
 
-- The `MustGatherPolicy` CRD is installed and serves `operator.openshift.io/v1` (project convention; controllers import `api/v1` only).
+- The `MustGatherPolicy` CRD is installed and serves only `operator.openshift.io/v1alpha1`, which is the storage version.
 - Phase 1 is a cluster-scoped singleton: `metadata.name` must be `cluster` (CEL-enforced).
+- The kind has no status subresource. `MustGather.status` is where a later controller records the applied policy.
 
 ## Invariants
 
-- Creating a `MustGatherPolicy` is opt-in. With no policy object, MustGather upload behavior is unchanged.
-- When `spec.uploadTargets` is omitted on an existing policy, upload destinations are not constrained by this API. Other policy fields (storage, resources, networkPolicy) may be present without affecting uploads until their controllers exist.
+- Creating a `MustGatherPolicy` is opt-in. With no policy object, MustGather upload behavior is unchanged and `MustGather.status.inheritsPolicy` stays unset.
+- `spec` contains only `uploadTargets`. Storage, resources, networkPolicy, and `allowUserOverrides` are not part of this version.
+- When `spec` or `spec.uploadTargets` is omitted or empty, the API contract permits no upload target.
 - When `spec.uploadTargets` is set, its shape is:
-  - `allowedTypes` lists permitted upload methods (`SFTP` today).
-  - `sftp.allowedHosts` lists permitted SFTP hostnames and may only be set when `SFTP` is in `allowedTypes` (CEL-enforced).
-- `DefaultSFTPHost` (`sftp.access.redhat.com`) is the canonical default hostname for MustGather SFTP when host is unset; the kubebuilder `+default` on `SFTPSpec.Host` must stay identical.
-- Storage, resources, and networkPolicy fields are part of the API surface for forward compatibility. This release does not reconcile or apply them.
+  - `allowedTypes` lists permitted upload methods (`SFTP` today). An omitted or empty list permits no upload type.
+  - `sftp.allowedHosts` lists permitted SFTP hostnames and may only be set when `SFTP` is in `allowedTypes` (CEL-enforced). When `SFTP` is allowed and `sftp` or `allowedHosts` is omitted or empty, no SFTP host is permitted.
+- The canonical default MustGather SFTP hostname remains the `+default` literal `sftp.access.redhat.com` on `SFTPSpec.Host` in both MustGather versions. Those two markers must stay identical.
+- This change does not enforce the allow list. MustGather reconciliation is unchanged until a follow-up controller applies the policy and writes `status.inheritsPolicy`.
 
 ## Rationale
 
-- `allowedTypes` plus per-type sub-fields (`sftp.allowedHosts`) keep method allowlisting separate from destination allowlisting so future S3/HTTP targets can add an enum value and sibling struct without reinterpreting `allowedHosts`.
-- Omitting `uploadTargets` while a policy exists avoids breaking SFTP when administrators create the singleton for storage or other future fields (MG-389 and siblings).
+- The enhancement ships the singleton on `v1alpha1` and reserves `v1` for multiple named policies plus `spec.inheritsPolicy` selection. Publishing the full policy on `v1` now would freeze a schema that phase expects to change.
+- Only `uploadTargets` is introduced. The other enhancement fields have no controller in this change; leaving them off the CRD avoids an unenforced storage, resource, and NetworkPolicy API.
+- `allowedTypes` plus the per-type sub-field (`sftp.allowedHosts`) keep method allowlisting separate from destination allowlisting, so a later S3 or HTTP target can add an enum value and a sibling struct.
+- Optional Go fields are pointers (`*MustGatherPolicySpec`, `*UploadTargetPolicy`, `*int64` on MustGather status). kube-api-linter requires that. JSON still omits an unset field. `inheritsPolicy.name` is an explicit string with DNS-1123 validation so the reference can carry markers; the serialized object is `name` plus `observedGeneration`, the same shape as the enhancement's embedded `LocalObjectReference`.
+- Policy status is omitted. Nothing reconciles the policy object, so an empty status would not report rollout. `MustGather.status.observedGeneration` and `status.inheritsPolicy` are the observation points, and they are defined on both MustGather versions.
 
 ## Trade-offs
 
-- Empty `allowedHosts` after opting into `uploadTargets` means no SFTP host is permitted by the API contract; administrators must list the default host explicitly if they want the managed endpoint.
-- Runtime enforcement of `uploadTargets` is delivered in a follow-up change; this PR only introduces the API, CRD, and example.
+- An empty `allowedHosts` after opting into `uploadTargets` means no SFTP host is permitted. Administrators who want the managed endpoint must list `sftp.access.redhat.com` explicitly.
+- Once enforcement exists, a policy object with `uploadTargets` omitted denies uploads. It is not a no-op. Until that controller lands, creating the object does not change running gathers.
+- Controllers import `api/v1` only (`prefer-v1-api`). A later reconciler that reads this kind has to be allowed to import `api/v1alpha1`, or the kind has to be promoted.
+- Runtime enforcement of `uploadTargets`, and population of `MustGather.status.inheritsPolicy`, are a follow-up. This change is the API, CRD, and example.

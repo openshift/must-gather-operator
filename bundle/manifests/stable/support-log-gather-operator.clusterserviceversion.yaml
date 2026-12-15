@@ -324,5 +324,5 @@ spec:
         group: operator.openshift.io
         kind: MustGatherPolicy
         name: mustgatherpolicies.operator.openshift.io
-        description: Cluster-scoped singleton for must-gather defaults and upload host allowlist
-        version: v1
+        description: Cluster-scoped singleton allowlist for must-gather upload targets (tech preview)
+        version: v1alpha1
