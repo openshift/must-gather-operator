@@ -414,10 +414,44 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              inheritsPolicy:
+                description: |-
+                  inheritsPolicy records the MustGatherPolicy that was resolved and applied
+                  to this MustGather, and the policy revision that was observed. It is unset
+                  when no policy applies.
+                properties:
+                  name:
+                    description: name is the metadata.name of the applied cluster-scoped
+                      MustGatherPolicy.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: a lowercase RFC 1123 subdomain must consist of lower
+                        case alphanumeric characters, '-' or '.', and must start and
+                        end with an alphanumeric character.
+                      rule: '!format.dns1123Subdomain().validate(self).hasValue()'
+                  observedGeneration:
+                    description: |-
+                      observedGeneration is the metadata.generation of the MustGatherPolicy that
+                      was last reconciled into this MustGather.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                required:
+                - name
+                type: object
               lastUpdate:
                 description: lastUpdate is the timestamp of the last status update.
                 format: date-time
                 type: string
+              observedGeneration:
+                description: |-
+                  observedGeneration is the metadata.generation of this MustGather that the
+                  controller has most recently reconciled.
+                format: int64
+                minimum: 0
+                type: integer
               reason:
                 description: reason is a human-readable message indicating details
                   about the current status.
@@ -825,9 +859,43 @@ spec:
                   - type
                   type: object
                 type: array
+              inheritsPolicy:
+                description: |-
+                  inheritsPolicy records the MustGatherPolicy that was resolved and applied
+                  to this MustGather, and the policy revision that was observed. It is unset
+                  when no policy applies.
+                properties:
+                  name:
+                    description: name is the metadata.name of the applied cluster-scoped
+                      MustGatherPolicy.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                    x-kubernetes-validations:
+                    - message: a lowercase RFC 1123 subdomain must consist of lower
+                        case alphanumeric characters, '-' or '.', and must start and
+                        end with an alphanumeric character.
+                      rule: '!format.dns1123Subdomain().validate(self).hasValue()'
+                  observedGeneration:
+                    description: |-
+                      observedGeneration is the metadata.generation of the MustGatherPolicy that
+                      was last reconciled into this MustGather.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                required:
+                - name
+                type: object
               lastUpdate:
                 format: date-time
                 type: string
+              observedGeneration:
+                description: |-
+                  observedGeneration is the metadata.generation of this MustGather that the
+                  controller has most recently reconciled.
+                format: int64
+                minimum: 0
+                type: integer
               reason:
                 type: string
               status:
