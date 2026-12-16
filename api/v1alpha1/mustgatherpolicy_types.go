@@ -20,27 +20,26 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// MustGatherPolicySpec defines the cluster-wide upload allow list for
-// must-gather runs. Storage, resource, and NetworkPolicy fields from the
-// enhancement are intentionally absent until a controller enforces them.
+// MustGatherPolicySpec defines configurations that are enforced
+// onto every MustGather run on the cluster.
 type MustGatherPolicySpec struct {
-	// uploadTargets is an allow list constraining where collected data may be
-	// uploaded. When omitted or empty, no upload target is permitted.
+	// uploadTargets restricts where the data collected by a MustGather run may be
+	// uploaded to. A MustGather may only upload to a destination that this allowlist permits.
+	// When omitted, no upload destination is permitted and collected data
+	// cannot be uploaded off the cluster.
 	// +optional
 	UploadTargets *UploadTargetPolicy `json:"uploadTargets,omitempty"`
 }
 
-// UploadTargetPolicy constrains the upload destinations a MustGather may use.
-//
-// allowedTypes is the discriminator: it says which upload target types are
-// permitted at all. Constraints specific to a type live in the sub-field named
-// for that type (sftp today), so a new type is added by appending one enum value
-// and one sub-field, without reinterpreting any existing field.
+// UploadTargetPolicy is the allow list of upload destinations that MustGather
+// runs may use. An upload is permitted only when both the upload method is
+// listed in allowedTypes and the destination it uses is listed in the settings for that method.
+// Only SFTP uploads are currently supported through sftp.allowedHosts.
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.sftp) || (has(self.allowedTypes) && 'SFTP' in self.allowedTypes)",message="sftp may only be set when SFTP is listed in allowedTypes"
 type UploadTargetPolicy struct {
-	// allowedTypes lists the upload target types permitted by this policy. When
-	// omitted or empty, no upload target is permitted.
+	// allowedTypes is the list of upload methods that MustGather runs are permitted
+	// to use. The only supported value is SFTP.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:items:Enum=SFTP
@@ -55,10 +54,14 @@ type UploadTargetPolicy struct {
 
 // SFTPUploadTargetPolicy constrains SFTP upload destinations.
 type SFTPUploadTargetPolicy struct {
-	// allowedHosts is an allow list of SFTP destination hostnames permitted as
-	// upload targets. When omitted or empty, no SFTP host is permitted.
-	// +optional
+	// allowedHosts is the list of SFTP server host names that MustGather runs are
+	// permitted to upload to, for example "sftp.access.redhat.com". A host name must
+	// match the host of the upload target exactly; wildcards are not supported.
+	// To allow uploads to the Red Hat case management endpoint, include
+	// "sftp.access.redhat.com" to this list.
+	// +required
 	// +listType=set
+	// +kubebuilder:validation:MinItems=1
 	AllowedHosts []string `json:"allowedHosts,omitempty"`
 }
 
@@ -67,20 +70,18 @@ type SFTPUploadTargetPolicy struct {
 // +kubebuilder:storageversion
 // +kubebuilder:validation:XValidation:rule="self.metadata.name == 'cluster'",message="MustGatherPolicy is a singleton; metadata.name must be 'cluster'"
 
-// MustGatherPolicy is the cluster-scoped upload allow list for must-gather runs.
+// MustGatherPolicy sets cluster-wide configurations on MustGather runs.
+// It is a singleton and the object must be named "cluster".
 //
-// Phase 1 serves this kind only on operator.openshift.io/v1alpha1. It is a
-// singleton: metadata.name must be "cluster". This version has no status:
-// nothing reconciles the policy object yet. The schema may change before the
-// API is promoted to v1.
+// A cluster has no MustGatherPolicy by default. Creating a new one is how an
+// administrator opts in to enforce configuration for all new MustGather runs.
 type MustGatherPolicy struct {
 	metav1.TypeMeta `json:",inline"`
 	// metadata is the standard object metadata.
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	// spec defines the upload-target allow list for must-gather runs.
-	// +optional
+	// spec defines the configurations that apply to MustGather runs.
 	Spec *MustGatherPolicySpec `json:"spec,omitempty"`
 }
 
