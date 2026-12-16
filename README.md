@@ -132,12 +132,12 @@ On CR deletion, the finalizer performs this same cleanup only when retention is 
 
 | Component | Version / Detail |
 |---|---|
-| Language | Go 1.26.0 |
+| Language | Go 1.26.7 |
 | API version | `operator.openshift.io/v1` (GA). `v1alpha1` deprecated but still served. |
 | CRD types | `api/v1/mustgather_types.go` (primary); `api/v1alpha1/` retained for backward compat |
 | Framework | [controller-runtime](https://github.com/kubernetes-sigs/controller-runtime) v0.25.3 |
-| Kubernetes client | client-go v0.37.3 |
-| Testing | [Ginkgo](https://github.com/onsi/ginkgo) v2 / [Gomega](https://github.com/onsi/gomega) v1.44 |
+| Kubernetes client | client-go v0.37.4 |
+| Testing | [Ginkgo](https://github.com/onsi/ginkgo) v2 / [Gomega](https://github.com/onsi/gomega) v1.45 |
 | Metrics | [Prometheus client_golang](https://github.com/prometheus/client_golang) v1.25, [operator-custom-metrics](https://github.com/openshift/operator-custom-metrics) |
 | SFTP | [pkg/sftp](https://github.com/pkg/sftp) v1.13 |
 | Build system | Makefile with [openshift-eng boilerplate](boilerplate/) |
