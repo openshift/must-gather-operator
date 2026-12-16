@@ -263,17 +263,18 @@ type ObfuscateConfig struct {
 	Source *PersistentVolumeConfig `json:"source,omitempty"`
 }
 
-// InheritedPolicyStatus identifies the MustGatherPolicy applied to a MustGather
+// InheritedPolicyStatus identifies the policy applied to a MustGather
 // and the policy generation that was reconciled into the run.
+//
+// ObjectReference identifies the policy object. The controller records
+// apiVersion, kind, name, uid, and resourceVersion. namespace and fieldPath
+// stay empty. observedGeneration stays beside the reference because
+// ObjectReference does not include it.
 type InheritedPolicyStatus struct {
-	// name is the metadata.name of the applied cluster-scoped MustGatherPolicy.
-	// +required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=253
-	// +kubebuilder:validation:XValidation:rule="!format.dns1123Subdomain().validate(self).hasValue()",message="a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character."
-	Name string `json:"name,omitempty"`
+	// +optional
+	corev1.ObjectReference `json:",inline"`
 
-	// observedGeneration is the metadata.generation of the MustGatherPolicy that
+	// observedGeneration is the metadata.generation of the policy object that
 	// was last reconciled into this MustGather.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
@@ -308,7 +309,7 @@ type MustGatherStatus struct {
 	ObservedGeneration *int64 `json:"observedGeneration,omitempty"`
 	// inheritsPolicy records the MustGatherPolicy that was resolved and applied
 	// to this MustGather, and the policy revision that was observed. It is unset
-	// when no policy applies.
+	// when no policy was applied during reconciliation.
 	// +optional
 	InheritsPolicy *InheritedPolicyStatus `json:"inheritsPolicy,omitempty"`
 }
