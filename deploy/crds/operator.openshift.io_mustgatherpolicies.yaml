@@ -18,12 +18,11 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          MustGatherPolicy is the cluster-scoped upload allow list for must-gather runs.
+          MustGatherPolicy sets cluster-wide configurations on MustGather runs.
+          It is a singleton and the object must be named "cluster".
 
-          Phase 1 serves this kind only on operator.openshift.io/v1alpha1. It is a
-          singleton: metadata.name must be "cluster". This version has no status:
-          nothing reconciles the policy object yet. The schema may change before the
-          API is promoted to v1.
+          A cluster has no MustGatherPolicy by default. Creating a new one is how an
+          administrator opts in to enforce configuration for all new MustGather runs.
         properties:
           apiVersion:
             description: |-
@@ -43,18 +42,20 @@ spec:
           metadata:
             type: object
           spec:
-            description: spec defines the upload-target allow list for must-gather
+            description: spec defines the configurations that apply to MustGather
               runs.
             properties:
               uploadTargets:
                 description: |-
-                  uploadTargets is an allow list constraining where collected data may be
-                  uploaded. When omitted or empty, no upload target is permitted.
+                  uploadTargets restricts where the data collected by a MustGather run may be
+                  uploaded to. A MustGather may only upload to a destination that this allowlist permits.
+                  When omitted, no upload destination is permitted and collected data
+                  cannot be uploaded off the cluster.
                 properties:
                   allowedTypes:
                     description: |-
-                      allowedTypes lists the upload target types permitted by this policy. When
-                      omitted or empty, no upload target is permitted.
+                      allowedTypes is the list of upload methods that MustGather runs are permitted
+                      to use. The only supported value is SFTP.
                     items:
                       description: UploadType defines the type of upload target.
                       enum:
@@ -70,12 +71,23 @@ spec:
                     properties:
                       allowedHosts:
                         description: |-
-                          allowedHosts is an allow list of SFTP destination hostnames permitted as
-                          upload targets. When omitted or empty, no SFTP host is permitted.
+                          allowedHosts is the list of SFTP server hosts that MustGather runs are
+                          permitted to upload to, for example "sftp.access.redhat.com". A value must
+                          match the host of the upload target exactly; wildcards are not supported.
+                          Each entry must be an IPv4 address, an IPv6 address, or a lowercase RFC 1123 hostname.
+                          To allow uploads to the Red Hat case management endpoint, include
+                          "sftp.access.redhat.com" to this list.
                         items:
                           type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid IPv4 address, IPv6 address, or
+                              RFC 1123 hostname
+                            rule: isIP(self) || (!self.matches('^[0-9.]+$') && !format.dns1123Subdomain().validate(self).hasValue())
+                        minItems: 1
                         type: array
                         x-kubernetes-list-type: set
+                    required:
+                    - allowedHosts
                     type: object
                 type: object
                 x-kubernetes-validations:
@@ -83,6 +95,8 @@ spec:
                   rule: '!has(self.sftp) || (has(self.allowedTypes) && ''SFTP'' in
                     self.allowedTypes)'
             type: object
+        required:
+        - spec
         type: object
         x-kubernetes-validations:
         - message: MustGatherPolicy is a singleton; metadata.name must be 'cluster'

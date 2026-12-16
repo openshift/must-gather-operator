@@ -54,14 +54,16 @@ type UploadTargetPolicy struct {
 
 // SFTPUploadTargetPolicy constrains SFTP upload destinations.
 type SFTPUploadTargetPolicy struct {
-	// allowedHosts is the list of SFTP server host names that MustGather runs are
-	// permitted to upload to, for example "sftp.access.redhat.com". A host name must
+	// allowedHosts is the list of SFTP server hosts that MustGather runs are
+	// permitted to upload to, for example "sftp.access.redhat.com". A value must
 	// match the host of the upload target exactly; wildcards are not supported.
+	// Each entry must be an IPv4 address, an IPv6 address, or a lowercase RFC 1123 hostname.
 	// To allow uploads to the Red Hat case management endpoint, include
 	// "sftp.access.redhat.com" to this list.
 	// +required
 	// +listType=set
 	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:XValidation:rule="isIP(self) || (!self.matches('^[0-9.]+$') && !format.dns1123Subdomain().validate(self).hasValue())",message="must be a valid IPv4 address, IPv6 address, or RFC 1123 hostname"
 	AllowedHosts []string `json:"allowedHosts,omitempty"`
 }
 
@@ -82,6 +84,7 @@ type MustGatherPolicy struct {
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
 	// spec defines the configurations that apply to MustGather runs.
+	// +required
 	Spec *MustGatherPolicySpec `json:"spec,omitempty"`
 }
 
