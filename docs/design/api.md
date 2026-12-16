@@ -16,6 +16,7 @@
 
 - Spec is immutable after create: `!has(oldSelf.spec) || self.spec == oldSelf.spec`. Correcting a typo means delete and recreate.
 - One CR is one gather operation, not a desired-state loop. Status may change; spec must not.
+- `status.observedGeneration` and `status.inheritsPolicy` are optional on both served versions. `observedGeneration` is the MustGather generation last reconciled. `inheritsPolicy` embeds `corev1.ObjectReference` and keeps the policy's `observedGeneration` beside it. The reference fields are optional. A later controller records `apiVersion`, `kind`, `name`, `uid`, and `resourceVersion`, and leaves `namespace` and `fieldPath` empty. Both stay unset when no policy applies. The reconciler does not write these fields yet.
 - `uploadTarget` is a discriminated union (`+union` / `+unionDiscriminator` / `+unionMember`). Invalid type/member combinations never reach the controller.
 - Generated files (`zz_generated.deepcopy.go`, `zz_generated.openapi.go`, CRD YAML) are produced by `make generate` and `make manifests`. They are never hand-edited.
 - New required spec fields either have a default or are optional so existing immutable CRs remain valid.
@@ -24,7 +25,7 @@
 
 - CEL spec immutability was chosen rather than controller-side diffing: the Job is already running with the original parameters, and Kubernetes cannot safely rewrite gather image, command, timeout, or upload target in place.
 - The upload union replaced flat SFTP fields so a later S3 or HTTP target can add an enum value and member without ambiguous combinations. The breaking change was accepted before v1 GA.
-- Dual-version CRD (`v1` + deprecated `v1alpha1`) keeps existing objects working while new work lands only on `v1`.
+- Dual-version CRD (`v1` storage + served `v1alpha1`) keeps existing objects working. Additive MustGather status fields are added to both versions so a read through either version sees the same status. `MustGatherPolicy` is served only as `v1alpha1` (see [mustgather-policy.md](mustgather-policy.md)).
 
 ## Trade-offs
 
