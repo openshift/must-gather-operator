@@ -1,0 +1,11 @@
+apiVersion: operator.openshift.io/v1alpha1
+kind: MustGatherPolicy
+metadata:
+  name: cluster
+spec:
+  uploadTargets:
+    allowedTypes:
+      - SFTP
+    sftp:
+      allowedHosts:
+        - sftp.access.redhat.com

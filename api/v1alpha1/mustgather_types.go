@@ -253,6 +253,19 @@ type ObfuscateConfig struct {
 	Source *PersistentVolumeConfig `json:"source,omitempty"`
 }
 
+// InheritedPolicy identifies the policy applied to a MustGather
+// and the policy generation that was reconciled into the run.
+type InheritedPolicy struct {
+	// +optional
+	corev1.ObjectReference `json:",inline"`
+
+	// observedGeneration is the metadata.generation of the policy object that
+	// was last reconciled into this MustGather.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	ObservedGeneration *int64 `json:"observedGeneration,omitempty"`
+}
+
 // MustGatherStatus defines the observed state of MustGather
 type MustGatherStatus struct {
 	Status     string             `json:"status,omitempty"`
@@ -260,6 +273,16 @@ type MustGatherStatus struct {
 	Reason     string             `json:"reason,omitempty"`
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
 	Completed  bool               `json:"completed"`
+	// observedGeneration is the metadata.generation of this MustGather that the
+	// controller has most recently reconciled.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	ObservedGeneration *int64 `json:"observedGeneration,omitempty"`
+	// inheritsPolicy records the MustGatherPolicy that was resolved and applied
+	// to this MustGather, and the policy revision that was observed. It is unset
+	// when no policy was applied during reconciliation.
+	// +optional
+	InheritsPolicy *InheritedPolicy `json:"inheritsPolicy,omitempty"`
 }
 
 func (m *MustGather) GetConditions() []metav1.Condition {
