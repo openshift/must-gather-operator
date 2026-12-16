@@ -65,9 +65,8 @@ spec:
                     x-kubernetes-list-type: set
                   sftp:
                     description: |-
-                      sftp constrains SFTP upload targets. It may only be set when SFTP appears
-                      in allowedTypes. When SFTP is allowed and this is omitted, no SFTP host is
-                      permitted.
+                      sftp contains SFTP related enforcement settings.
+                      It may only be set when SFTP appears in allowedTypes.
                     properties:
                       allowedHosts:
                         description: |-
@@ -78,11 +77,13 @@ spec:
                           To allow uploads to the Red Hat case management endpoint, include
                           "sftp.access.redhat.com" to this list.
                         items:
+                          maxLength: 253
                           type: string
                           x-kubernetes-validations:
                           - message: must be a valid IPv4 address, IPv6 address, or
                               RFC 1123 hostname
                             rule: isIP(self) || (!self.matches('^[0-9.]+$') && !format.dns1123Subdomain().validate(self).hasValue())
+                        maxItems: 32
                         minItems: 1
                         type: array
                         x-kubernetes-list-type: set

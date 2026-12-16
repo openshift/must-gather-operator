@@ -16,7 +16,7 @@
 - `spec` is required. An object without `spec` is rejected. When `spec.uploadTargets` is omitted or empty, the API contract permits no upload target.
 - When `spec.uploadTargets` is set, its shape is:
   - `allowedTypes` lists permitted upload methods (`SFTP` today). An omitted or empty list permits no upload type.
-  - `sftp.allowedHosts` lists permitted SFTP hosts and may only be set when `SFTP` is in `allowedTypes` (CEL-enforced). When `SFTP` is allowed and `sftp` is omitted, no SFTP host is permitted. When `sftp` is set, `allowedHosts` is required and must list at least one host. Each entry must be an IPv4 address, an IPv6 address, or a lowercase RFC 1123 hostname (CEL on the list items: `isIP` or `format.dns1123Subdomain`). Admission rejects uppercase hostnames, wildcards, and `host:port` values.
+  - `sftp.allowedHosts` lists permitted SFTP hosts and may only be set when `SFTP` is in `allowedTypes` (CEL-enforced). When `SFTP` is allowed and `sftp` is omitted, no SFTP host is permitted. When `sftp` is set, `allowedHosts` is required and must list at least one host and at most 32. Each entry is at most 253 characters and must be an IPv4 address, an IPv6 address, or a lowercase RFC 1123 hostname (CEL on the list items: `isIP` or `format.dns1123Subdomain`). Admission rejects uppercase hostnames, wildcards, and `host:port` values.
 - The canonical default MustGather SFTP hostname remains the `+default` literal `sftp.access.redhat.com` on `SFTPSpec.Host` in both MustGather versions. Those two markers must stay identical.
 - This change does not enforce the allow list. MustGather reconciliation is unchanged until a follow-up controller applies the policy and writes `status.inheritsPolicy`.
 
@@ -32,6 +32,7 @@
 
 - Omitting `sftp` after allowing `SFTP` permits no SFTP host. When `sftp` is set, `allowedHosts` must list at least one host. Administrators who want the managed endpoint must list `sftp.access.redhat.com` explicitly.
 - `allowedHosts` accepts an IP address or a lowercase RFC 1123 hostname. `SFTPSpec.Host` can still include a port or a bracketed IPv6 address, and those strings cannot be named in this allow list.
+- `allowedHosts` is capped at 32 entries of 253 characters so the per-item CEL rule stays inside the CRD admission cost budget. A longer list or a longer entry is rejected.
 - Once enforcement exists, a policy object with `uploadTargets` omitted denies uploads. It is not a no-op. Until that controller lands, creating the object does not change running gathers.
 - Controllers import `api/v1` only (`prefer-v1-api`). A later reconciler that reads this kind has to be allowed to import `api/v1alpha1`, or the kind has to be promoted.
 - `inheritsPolicy` includes `namespace` and `fieldPath` because those fields belong to `corev1.ObjectReference`. They stay empty for this cluster-scoped policy.

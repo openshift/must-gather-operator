@@ -45,9 +45,8 @@ type UploadTargetPolicy struct {
 	// +kubebuilder:validation:items:Enum=SFTP
 	AllowedTypes []UploadType `json:"allowedTypes,omitempty"`
 
-	// sftp constrains SFTP upload targets. It may only be set when SFTP appears
-	// in allowedTypes. When SFTP is allowed and this is omitted, no SFTP host is
-	// permitted.
+	// sftp contains SFTP related enforcement settings.
+	// It may only be set when SFTP appears in allowedTypes.
 	// +optional
 	SFTP *SFTPUploadTargetPolicy `json:"sftp,omitempty"`
 }
@@ -63,6 +62,8 @@ type SFTPUploadTargetPolicy struct {
 	// +required
 	// +listType=set
 	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MaxLength=253
 	// +kubebuilder:validation:items:XValidation:rule="isIP(self) || (!self.matches('^[0-9.]+$') && !format.dns1123Subdomain().validate(self).hasValue())",message="must be a valid IPv4 address, IPv6 address, or RFC 1123 hostname"
 	AllowedHosts []string `json:"allowedHosts,omitempty"`
 }

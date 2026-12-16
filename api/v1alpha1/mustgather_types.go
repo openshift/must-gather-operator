@@ -255,11 +255,6 @@ type ObfuscateConfig struct {
 
 // InheritedPolicy identifies the policy applied to a MustGather
 // and the policy generation that was reconciled into the run.
-//
-// ObjectReference identifies the policy object. The controller records
-// apiVersion, kind, name, uid, and resourceVersion. namespace and fieldPath
-// stay empty. observedGeneration stays beside the reference because
-// ObjectReference does not include it.
 type InheritedPolicy struct {
 	// +optional
 	corev1.ObjectReference `json:",inline"`
