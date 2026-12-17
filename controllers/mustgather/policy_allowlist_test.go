@@ -17,6 +17,7 @@ limitations under the License.
 package mustgather
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,6 +27,10 @@ import (
 
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
 	mustgatherv1alpha1 "github.com/openshift/must-gather-operator/api/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 )
 
@@ -81,6 +86,36 @@ func TestDefaultSFTPHostMatchesCRDDefault(t *testing.T) {
 		if got := m[1]; got != defaultSFTPHost {
 			t.Fatalf("MustGather CRD host default = %q, want defaultSFTPHost %q in %s", got, defaultSFTPHost, crdPath)
 		}
+	}
+}
+
+func TestInheritedPolicyFrom(t *testing.T) {
+	if got := inheritedPolicyFrom(nil); got != nil {
+		t.Fatalf("inheritedPolicyFrom(nil) = %#v, want nil", got)
+	}
+
+	policy := &mustgatherv1alpha1.MustGatherPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            mustGatherPolicyName,
+			Namespace:       "should-not-copy",
+			UID:             types.UID("uid-1"),
+			ResourceVersion: "42",
+			Generation:      7,
+		},
+	}
+	got := inheritedPolicyFrom(policy)
+	if got == nil {
+		t.Fatal("inheritedPolicyFrom() = nil")
+	}
+	if got.APIVersion != mustgatherv1alpha1.GroupVersion.String() || got.Kind != mustGatherPolicyKind ||
+		got.Name != mustGatherPolicyName || got.UID != policy.UID || got.ResourceVersion != "42" {
+		t.Fatalf("inheritedPolicyFrom() identity = %#v", got.ObjectReference)
+	}
+	if got.Namespace != "" || got.FieldPath != "" {
+		t.Fatalf("inheritedPolicyFrom() copied namespace %q or fieldPath %q", got.Namespace, got.FieldPath)
+	}
+	if got.ObservedGeneration == nil || *got.ObservedGeneration != 7 {
+		t.Fatalf("observedGeneration = %v, want 7", got.ObservedGeneration)
 	}
 }
 
@@ -236,6 +271,79 @@ func TestValidateSFTPHostAllowlist(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+type fakeGroupVersionLister struct {
+	got  string
+	list *metav1.APIResourceList
+	err  error
+}
+
+func (f *fakeGroupVersionLister) ServerResourcesForGroupVersion(groupVersion string) (*metav1.APIResourceList, error) {
+	f.got = groupVersion
+	return f.list, f.err
+}
+
+func TestMustGatherPolicyServed(t *testing.T) {
+	policyResource := metav1.APIResource{Name: mustGatherPolicyResource, Kind: "MustGatherPolicy"}
+	mustGatherResource := metav1.APIResource{Name: "mustgathers", Kind: "MustGather"}
+	gv := mustgatherv1alpha1.GroupVersion.String()
+
+	tests := []struct {
+		name    string
+		list    *metav1.APIResourceList
+		err     error
+		want    bool
+		wantErr bool
+	}{
+		{
+			name: "resource listed",
+			list: &metav1.APIResourceList{
+				GroupVersion: gv,
+				APIResources: []metav1.APIResource{mustGatherResource, policyResource},
+			},
+			want: true,
+		},
+		{
+			name: "group served without policy",
+			list: &metav1.APIResourceList{
+				GroupVersion: gv,
+				APIResources: []metav1.APIResource{mustGatherResource, {Name: mustGatherPolicyResource + "/status"}},
+			},
+		},
+		{name: "nil list"},
+		{
+			name: "missing group version",
+			err:  apierrors.NewNotFound(schema.GroupResource{Group: "operator.openshift.io", Resource: "v1alpha1"}, ""),
+		},
+		{
+			name:    "discovery failure",
+			err:     fmt.Errorf("apiserver unavailable"),
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lister := &fakeGroupVersionLister{list: tt.list, err: tt.err}
+			got, err := mustGatherPolicyServed(lister)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("mustGatherPolicyServed() error = %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("mustGatherPolicyServed() = %v, want %v", got, tt.want)
+			}
+			if lister.got != gv {
+				t.Fatalf("discovered %q, want %q", lister.got, gv)
 			}
 		})
 	}

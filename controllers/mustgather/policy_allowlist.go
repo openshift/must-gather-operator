@@ -23,6 +23,7 @@ import (
 
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
 	mustgatherv1alpha1 "github.com/openshift/must-gather-operator/api/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -31,18 +32,44 @@ const (
 	// cluster-scoped MustGatherPolicy singleton.
 	mustGatherPolicyName = "cluster"
 
+	// mustGatherPolicyResource is the plural name of the MustGatherPolicy CRD.
+	mustGatherPolicyResource = "mustgatherpolicies"
+
 	// defaultSFTPHost is the apiserver default for SFTPSpec.Host.
 	// Kubebuilder default markers cannot reference this constant, so the
 	// marker literals in v1 and v1alpha1 must stay equal to this string.
 	defaultSFTPHost = "sftp.access.redhat.com"
 
 	sftpHostNotPermittedMessage = "SFTP host is not permitted by MustGatherPolicy"
+
+	mustGatherPolicyKind = "MustGatherPolicy"
 )
 
 // addMustGatherPolicyToScheme registers the v1alpha1 MustGatherPolicy kind.
 // The reconciler reads that kind, which is not part of the v1 scheme.
 func addMustGatherPolicyToScheme(s *runtime.Scheme) error {
 	return mustgatherv1alpha1.AddToScheme(s)
+}
+
+// inheritedPolicyFrom copies the MustGatherPolicy identity observed for this
+// reconcile. Callers pass that same object into the status update and do not
+// read the policy again. A nil policy leaves inheritsPolicy unset. namespace
+// and fieldPath stay empty.
+func inheritedPolicyFrom(policy *mustgatherv1alpha1.MustGatherPolicy) *mustgatherv1.InheritedPolicy {
+	if policy == nil {
+		return nil
+	}
+	generation := policy.GetGeneration()
+	return &mustgatherv1.InheritedPolicy{
+		ObjectReference: corev1.ObjectReference{
+			APIVersion:      mustgatherv1alpha1.GroupVersion.String(),
+			Kind:            mustGatherPolicyKind,
+			Name:            policy.GetName(),
+			UID:             policy.GetUID(),
+			ResourceVersion: policy.GetResourceVersion(),
+		},
+		ObservedGeneration: &generation,
+	}
 }
 
 // effectiveSFTPHost returns the SFTP hostname that will be used for upload,

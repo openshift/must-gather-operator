@@ -80,6 +80,8 @@ linters:
             - "!**/controllers/mustgather/policy_allowlist_test.go"
             - "!**/controllers/mustgather/mustgather_controller.go"
             - "!**/controllers/mustgather/mustgather_controller_test.go"
+            - "!**/controllers/mustgather/networkpolicy_test.go"
+            - "!**/controllers/mustgather/predicates_test.go"
           deny:
             - pkg: github.com/openshift/must-gather-operator/api/v1alpha1
               desc: v1alpha1 is deprecated; use api/v1 (main.go and E2E may register both)
