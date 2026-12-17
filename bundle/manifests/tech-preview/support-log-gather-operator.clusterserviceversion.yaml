@@ -175,6 +175,14 @@ spec:
               verbs:
                 - update
             - apiGroups:
+                - operator.openshift.io
+              resources:
+                - mustgatherpolicies
+              verbs:
+                - get
+                - list
+                - watch
+            - apiGroups:
                 - config.openshift.io
               resources:
                 - clusterversions
@@ -265,5 +273,5 @@ spec:
         group: operator.openshift.io
         kind: MustGatherPolicy
         name: mustgatherpolicies.operator.openshift.io
-        description: Cluster-scoped singleton allowlist for must-gather upload targets (tech preview)
+        description: Singleton sets cluster-wide configuration on MustGather runs
         version: v1alpha1
