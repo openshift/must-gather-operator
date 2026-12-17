@@ -173,7 +173,7 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 		Expect(err).NotTo(HaveOccurred(), "Failed to create admin typed client")
 
 		ginkgo.By("Verifying must-gather-operator is deployed and available")
-		verifyOperatorDeployment()
+		verifyOperatorDeployment(testCtx, adminClient)
 
 		ginkgo.By("Getting operator image for verification pods")
 		operatorImage, err = getOperatorImage()
@@ -5087,15 +5087,18 @@ func createNonAdminClient() client.Client {
 }
 
 // verifyOperatorDeployment asserts that the must-gather-operator deployment exists and has ready replicas.
-func verifyOperatorDeployment() {
+// The context and client are passed in so that suites which do not share the
+// "MustGather resource" container's globals (e.g. the MustGatherPolicy allowlist
+// suite, which may run on its own under a Ginkgo label filter) can call it.
+func verifyOperatorDeployment(ctx context.Context, c client.Client) {
 	ginkgo.By("Checking must-gather-operator namespace exists")
 	ns := &corev1.Namespace{}
-	err := adminClient.Get(testCtx, client.ObjectKey{Name: operatorNamespace}, ns)
+	err := c.Get(ctx, client.ObjectKey{Name: operatorNamespace}, ns)
 	Expect(err).NotTo(HaveOccurred(), "must-gather-operator namespace should exist")
 
 	ginkgo.By("Checking must-gather-operator deployment exists and is available")
 	deployment := &appsv1.Deployment{}
-	err = adminClient.Get(testCtx, client.ObjectKey{
+	err = c.Get(ctx, client.ObjectKey{
 		Name:      operatorDeployment,
 		Namespace: operatorNamespace,
 	}, deployment)
