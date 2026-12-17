@@ -1683,6 +1683,7 @@ func TestReconcile(t *testing.T) {
 			expectResult: reconcile.Result{},
 			postTestChecks: func(t *testing.T, cl client.Client) {
 				assertAllowlistRejected(t, cl, "ns")
+				assertInheritedPolicy(t, cl, "ns", true)
 			},
 		},
 		{
@@ -1698,6 +1699,7 @@ func TestReconcile(t *testing.T) {
 			expectResult: reconcile.Result{},
 			postTestChecks: func(t *testing.T, cl client.Client) {
 				assertUploadHost(t, cl, "ns", "sftp.example.com")
+				assertInheritedPolicy(t, cl, "ns", true)
 			},
 		},
 		{
@@ -1713,6 +1715,7 @@ func TestReconcile(t *testing.T) {
 			expectResult: reconcile.Result{},
 			postTestChecks: func(t *testing.T, cl client.Client) {
 				assertUploadHost(t, cl, "ns", defaultSFTPHost)
+				assertInheritedPolicy(t, cl, "ns", true)
 			},
 		},
 		{
@@ -1728,6 +1731,7 @@ func TestReconcile(t *testing.T) {
 			expectResult: reconcile.Result{},
 			postTestChecks: func(t *testing.T, cl client.Client) {
 				assertUploadHost(t, cl, "ns", "sftp.example.com")
+				assertInheritedPolicy(t, cl, "ns", false)
 			},
 		},
 		{
@@ -1747,6 +1751,7 @@ func TestReconcile(t *testing.T) {
 			expectResult: reconcile.Result{},
 			postTestChecks: func(t *testing.T, cl client.Client) {
 				assertAllowlistRejected(t, cl, "ns")
+				assertInheritedPolicy(t, cl, "ns", true)
 			},
 		},
 		{
@@ -1773,6 +1778,7 @@ func TestReconcile(t *testing.T) {
 			expectResult: reconcile.Result{},
 			postTestChecks: func(t *testing.T, cl client.Client) {
 				assertUploadHost(t, cl, "ns", "sftp.example.com")
+				assertInheritedPolicy(t, cl, "ns", false)
 			},
 		},
 	}
@@ -2098,6 +2104,250 @@ func assertAllowlistRejected(t *testing.T, cl client.Client, namespace string) {
 	job := &batchv1.Job{}
 	if err := cl.Get(context.TODO(), types.NamespacedName{Namespace: namespace, Name: "example-mustgather"}, job); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected job not to be created, got err=%v job=%v", err, job)
+	}
+}
+
+func TestRunningJobKeepsInheritedPolicySnapshot(t *testing.T) {
+	t.Setenv("OPERATOR_IMAGE", "img")
+	t.Setenv("DEFAULT_MUST_GATHER_IMAGE", "test-must-gather-image")
+	t.Setenv("OPERATOR_NAMESPACE", "must-gather-operator")
+
+	s := runtime.NewScheme()
+	if err := corev1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := networkingv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := batchv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := mustgatherv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := addMustGatherPolicyToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := configv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := imagev1.Install(s); err != nil {
+		t.Fatal(err)
+	}
+
+	policy := allowSFTPHosts(defaultSFTPHost, "sftp.example.com")
+	policy.Generation = 3
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(sftpAllowlistObjects("ns", ptr.To("sftp.example.com"), policy)...).WithStatusSubresource(&mustgatherv1.MustGather{}).Build()
+
+	original := sftpDialFunc
+	t.Cleanup(func() { sftpDialFunc = original })
+	sftpDialFunc = func(context.Context, string, string, string) error { return nil }
+
+	r := &MustGatherReconciler{
+		ReconcilerBase:             util.NewReconcilerBase(cl, s, &rest.Config{}, &record.FakeRecorder{}, nil),
+		DefaultMustGatherImage:     "test-must-gather-image",
+		OperatorNamespace:          "must-gather-operator",
+		OperatorServiceAccountName: mgconfig.OperatorName,
+	}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "example-mustgather", Namespace: "ns"}}
+	if _, err := r.Reconcile(context.TODO(), req); err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+	assertInheritedPolicy(t, cl, "ns", true)
+
+	stored := &mustgatherv1.MustGather{}
+	if err := cl.Get(context.TODO(), req.NamespacedName, stored); err != nil {
+		t.Fatal(err)
+	}
+	wantRV := stored.Status.InheritsPolicy.ResourceVersion
+	wantGen := *stored.Status.InheritsPolicy.ObservedGeneration
+
+	live := &mustgatherv1alpha1.MustGatherPolicy{}
+	if err := cl.Get(context.TODO(), types.NamespacedName{Name: mustGatherPolicyName}, live); err != nil {
+		t.Fatal(err)
+	}
+	live.Generation = 9
+	live.Spec.UploadTargets.SFTP.AllowedHosts = []string{defaultSFTPHost}
+	if err := cl.Update(context.TODO(), live); err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Get(context.TODO(), types.NamespacedName{Name: mustGatherPolicyName}, live); err != nil {
+		t.Fatal(err)
+	}
+	if live.ResourceVersion == wantRV && live.Generation == wantGen {
+		t.Fatal("policy update did not change the observed revision")
+	}
+
+	if _, err := r.Reconcile(context.TODO(), req); err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	out := &mustgatherv1.MustGather{}
+	if err := cl.Get(context.TODO(), req.NamespacedName, out); err != nil {
+		t.Fatal(err)
+	}
+	got := out.Status.InheritsPolicy
+	if got == nil || got.ResourceVersion != wantRV || got.ObservedGeneration == nil || *got.ObservedGeneration != wantGen {
+		t.Fatalf("inheritsPolicy = %#v, want resourceVersion %s generation %d", got, wantRV, wantGen)
+	}
+}
+
+func TestMustGatherPolicyReader(t *testing.T) {
+	cached := fake.NewClientBuilder().Build()
+	direct := fake.NewClientBuilder().Build()
+	withReader := &MustGatherReconciler{
+		ReconcilerBase: util.NewReconcilerBase(cached, runtime.NewScheme(), &rest.Config{}, nil, direct),
+	}
+	if withReader.mustGatherPolicyReader() != direct {
+		t.Fatal("expected the API reader")
+	}
+	withoutReader := &MustGatherReconciler{
+		ReconcilerBase: util.NewReconcilerBase(cached, runtime.NewScheme(), &rest.Config{}, nil, nil),
+	}
+	if withoutReader.mustGatherPolicyReader() != cached {
+		t.Fatal("expected the cached client")
+	}
+}
+
+func TestJobCreateRecordsPolicyReadForThatComputation(t *testing.T) {
+	t.Setenv("OPERATOR_IMAGE", "img")
+	t.Setenv("DEFAULT_MUST_GATHER_IMAGE", "test-must-gather-image")
+	t.Setenv("OPERATOR_NAMESPACE", "must-gather-operator")
+
+	original := sftpDialFunc
+	t.Cleanup(func() { sftpDialFunc = original })
+	sftpDialFunc = func(context.Context, string, string, string) error { return nil }
+
+	newReconciler := func(t *testing.T, objects []client.Object) (client.Client, *MustGatherReconciler) {
+		t.Helper()
+		s := runtime.NewScheme()
+		for _, add := range []func(*runtime.Scheme) error{
+			corev1.AddToScheme,
+			networkingv1.AddToScheme,
+			batchv1.AddToScheme,
+			mustgatherv1.AddToScheme,
+			addMustGatherPolicyToScheme,
+			configv1.AddToScheme,
+			imagev1.Install,
+		} {
+			if err := add(s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(objects...).WithStatusSubresource(&mustgatherv1.MustGather{}).Build()
+		r := &MustGatherReconciler{
+			ReconcilerBase:             util.NewReconcilerBase(cl, s, &rest.Config{}, &record.FakeRecorder{}, nil),
+			DefaultMustGatherImage:     "test-must-gather-image",
+			OperatorNamespace:          "must-gather-operator",
+			OperatorServiceAccountName: mgconfig.OperatorName,
+		}
+		return cl, r
+	}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "example-mustgather", Namespace: "ns"}}
+
+	t.Run("deleted policy is cleared when the job is computed", func(t *testing.T) {
+		policy := allowSFTPHosts(defaultSFTPHost)
+		policy.Generation = 3
+		objects := sftpAllowlistObjects("ns", nil, policy)
+		var initial []client.Object
+		var secret *corev1.Secret
+		for _, obj := range objects {
+			if s, ok := obj.(*corev1.Secret); ok {
+				secret = s
+				continue
+			}
+			initial = append(initial, obj)
+		}
+		cl, r := newReconciler(t, initial)
+
+		if _, err := r.Reconcile(context.TODO(), req); err == nil {
+			t.Fatal("expected secret-not-found error before the job exists")
+		}
+		job := &batchv1.Job{}
+		if err := cl.Get(context.TODO(), req.NamespacedName, job); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected no job before the secret exists, err=%v", err)
+		}
+		assertInheritedPolicy(t, cl, "ns", true)
+
+		if err := cl.Delete(context.TODO(), policy); err != nil {
+			t.Fatal(err)
+		}
+		if err := cl.Create(context.TODO(), secret); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(context.TODO(), req); err != nil {
+			t.Fatalf("job create reconcile: %v", err)
+		}
+		assertInheritedPolicy(t, cl, "ns", false)
+		assertUploadHost(t, cl, "ns", defaultSFTPHost)
+	})
+
+	t.Run("job create records the generation read for that computation", func(t *testing.T) {
+		policy := allowSFTPHosts(defaultSFTPHost)
+		policy.Generation = 3
+		objects := sftpAllowlistObjects("ns", nil, policy)
+		var initial []client.Object
+		var secret *corev1.Secret
+		for _, obj := range objects {
+			if s, ok := obj.(*corev1.Secret); ok {
+				secret = s
+				continue
+			}
+			initial = append(initial, obj)
+		}
+		cl, r := newReconciler(t, initial)
+
+		if _, err := r.Reconcile(context.TODO(), req); err == nil {
+			t.Fatal("expected secret-not-found error before the job exists")
+		}
+
+		live := &mustgatherv1alpha1.MustGatherPolicy{}
+		if err := cl.Get(context.TODO(), types.NamespacedName{Name: mustGatherPolicyName}, live); err != nil {
+			t.Fatal(err)
+		}
+		live.Generation = 9
+		if err := cl.Update(context.TODO(), live); err != nil {
+			t.Fatal(err)
+		}
+		if err := cl.Create(context.TODO(), secret); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(context.TODO(), req); err != nil {
+			t.Fatalf("job create reconcile: %v", err)
+		}
+		assertInheritedPolicy(t, cl, "ns", true)
+		assertUploadHost(t, cl, "ns", defaultSFTPHost)
+	})
+}
+
+func assertInheritedPolicy(t *testing.T, cl client.Client, namespace string, wantPolicy bool) {
+	t.Helper()
+	out := &mustgatherv1.MustGather{}
+	if err := cl.Get(context.TODO(), types.NamespacedName{Name: "example-mustgather", Namespace: namespace}, out); err != nil {
+		t.Fatalf("failed to get mustgather: %v", err)
+	}
+	var got *mustgatherv1.InheritedPolicy
+	if out.Status != nil {
+		got = out.Status.InheritsPolicy
+	}
+	if !wantPolicy {
+		if got != nil {
+			t.Fatalf("expected inheritsPolicy to be unset, got %#v", got)
+		}
+		return
+	}
+	policy := &mustgatherv1alpha1.MustGatherPolicy{}
+	if err := cl.Get(context.TODO(), types.NamespacedName{Name: mustGatherPolicyName}, policy); err != nil {
+		t.Fatalf("failed to get MustGatherPolicy: %v", err)
+	}
+	if got == nil {
+		t.Fatal("expected inheritsPolicy to be set")
+	}
+	if got.APIVersion != mustgatherv1alpha1.GroupVersion.String() || got.Kind != mustGatherPolicyKind ||
+		got.Name != policy.Name || got.UID != policy.UID || got.ResourceVersion != policy.ResourceVersion ||
+		got.Namespace != "" || got.FieldPath != "" ||
+		got.ObservedGeneration == nil || *got.ObservedGeneration != policy.Generation {
+		t.Fatalf("inheritsPolicy = %#v, policy uid=%s rv=%s generation=%d", got, policy.UID, policy.ResourceVersion, policy.Generation)
 	}
 }
 
