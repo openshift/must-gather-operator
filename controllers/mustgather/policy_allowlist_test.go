@@ -17,9 +17,12 @@ limitations under the License.
 package mustgather
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strings"
@@ -27,11 +30,14 @@ import (
 
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
 	mustgatherv1alpha1 "github.com/openshift/must-gather-operator/api/v1alpha1"
+	batchv1 "k8s.io/api/batch/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 func TestEffectiveSFTPHost(t *testing.T) {
@@ -346,5 +352,42 @@ func TestMustGatherPolicyServed(t *testing.T) {
 				t.Fatalf("discovered %q, want %q", lister.got, gv)
 			}
 		})
+	}
+}
+
+func TestMapMustGatherPolicy(t *testing.T) {
+	mgA := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "ns-b"}}
+	mgB := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns-a"}}
+	completed := &mustgatherv1.MustGather{
+		ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: "ns-a"},
+		Status:     &mustgatherv1.MustGatherStatus{Completed: ptr.To(true)},
+	}
+	running := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "running", Namespace: "ns-b"}}
+	runningJob := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "running", Namespace: "ns-b"}}
+	r := newTestReconciler(t, []client.Object{mgA, mgB, completed, running, runningJob}, interceptClient{})
+	policy := &mustgatherv1alpha1.MustGatherPolicy{ObjectMeta: metav1.ObjectMeta{Name: mustGatherPolicyName}}
+
+	got := r.mapMustGatherPolicy(context.Background(), policy)
+	want := []reconcile.Request{
+		{NamespacedName: types.NamespacedName{Name: "a", Namespace: "ns-a"}},
+		{NamespacedName: types.NamespacedName{Name: "b", Namespace: "ns-b"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
+	if got := r.mapMustGatherPolicy(context.Background(), &mustgatherv1alpha1.MustGatherPolicy{ObjectMeta: metav1.ObjectMeta{Name: "other"}}); got != nil {
+		t.Fatalf("other name: %#v", got)
+	}
+	if got := r.mapMustGatherPolicy(context.Background(), nil); got != nil {
+		t.Fatalf("nil: %#v", got)
+	}
+
+	failing := newTestReconciler(t, []client.Object{mgA}, interceptClient{
+		onList: func(context.Context, client.ObjectList, ...client.ListOption) error {
+			return errors.New("list failed")
+		},
+	})
+	if got := failing.mapMustGatherPolicy(context.Background(), policy); got != nil {
+		t.Fatalf("list failure: %#v", got)
 	}
 }
