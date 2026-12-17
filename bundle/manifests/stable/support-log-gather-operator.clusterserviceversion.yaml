@@ -175,6 +175,14 @@ spec:
               verbs:
                 - update
             - apiGroups:
+                - operator.openshift.io
+              resources:
+                - mustgatherpolicies
+              verbs:
+                - get
+                - list
+                - watch
+            - apiGroups:
                 - config.openshift.io
               resources:
                 - clusterversions

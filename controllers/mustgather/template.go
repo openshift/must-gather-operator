@@ -277,8 +277,8 @@ func initializeJobTemplate(name string, namespace string, serviceAccountRef stri
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
 					networkPolicyLabel: "default", jobNetworkPolicyLabel: networkPolicyIdentity(name),
-					appNameLabel:       appNameMustGather,
-					appManagedByLabel:  networkPolicyManager,
+					appNameLabel:      appNameMustGather,
+					appManagedByLabel: networkPolicyManager,
 				}},
 				Spec: corev1.PodSpec{
 					Affinity: &corev1.Affinity{
@@ -512,7 +512,7 @@ func getUploadContainer(
 			},
 			corev1.EnvVar{
 				Name:  uploadEnvHost,
-				Value: derefString(sftp.Host),
+				Value: effectiveSFTPHost(sftp),
 			},
 			corev1.EnvVar{
 				Name:  uploadEnvInternalUser,
