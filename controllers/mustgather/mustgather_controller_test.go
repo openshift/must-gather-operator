@@ -11,13 +11,17 @@ import (
 	configv1 "github.com/openshift/api/config/v1"
 	imagev1 "github.com/openshift/api/image/v1"
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
+	mustgatherv1alpha1 "github.com/openshift/must-gather-operator/api/v1alpha1"
 	mgconfig "github.com/openshift/must-gather-operator/config"
 	"github.com/redhat-cop/operator-utils/pkg/util"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -263,6 +267,7 @@ func TestCleanupMustGatherResources(t *testing.T) {
 			}
 			_ = batchv1.AddToScheme(s)
 			_ = mustgatherv1.AddToScheme(s)
+			_ = addMustGatherPolicyToScheme(s)
 
 			// Setup objects and client
 			objects := tt.setupObjects()
@@ -494,6 +499,7 @@ func TestHandleJobCompletion(t *testing.T) {
 			}
 			_ = batchv1.AddToScheme(s)
 			_ = mustgatherv1.AddToScheme(s)
+			_ = addMustGatherPolicyToScheme(s)
 
 			objects := tt.setupObjects()
 			base := fake.NewClientBuilder().WithScheme(s).WithObjects(objects...).WithStatusSubresource(&mustgatherv1.MustGather{}).Build()
@@ -1664,6 +1670,111 @@ func TestReconcile(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "reconcile_sftp_host_rejected_by_mustgatherpolicy_allowlist",
+			setupEnv: func(t *testing.T) {
+				t.Setenv("OPERATOR_IMAGE", "img")
+			},
+			setupObjects: func() []client.Object {
+				return sftpAllowlistObjects("ns", ptr.To("disallowed.sftp.example.com"), allowSFTPHosts(defaultSFTPHost))
+			},
+			interceptors: func() interceptClient { return interceptClient{} },
+			expectError:  false,
+			expectResult: reconcile.Result{},
+			postTestChecks: func(t *testing.T, cl client.Client) {
+				assertAllowlistRejected(t, cl, "ns")
+			},
+		},
+		{
+			name: "reconcile_sftp_host_allowed_by_mustgatherpolicy_creates_job",
+			setupEnv: func(t *testing.T) {
+				t.Setenv("OPERATOR_IMAGE", "img")
+			},
+			setupObjects: func() []client.Object {
+				return sftpAllowlistObjects("ns", ptr.To("sftp.example.com"), allowSFTPHosts(defaultSFTPHost, "sftp.example.com"))
+			},
+			interceptors: func() interceptClient { return interceptClient{} },
+			expectError:  false,
+			expectResult: reconcile.Result{},
+			postTestChecks: func(t *testing.T, cl client.Client) {
+				assertUploadHost(t, cl, "ns", "sftp.example.com")
+			},
+		},
+		{
+			name: "reconcile_omitted_sftp_host_uses_default_when_allowlisted",
+			setupEnv: func(t *testing.T) {
+				t.Setenv("OPERATOR_IMAGE", "img")
+			},
+			setupObjects: func() []client.Object {
+				return sftpAllowlistObjects("ns", nil, allowSFTPHosts(defaultSFTPHost))
+			},
+			interceptors: func() interceptClient { return interceptClient{} },
+			expectError:  false,
+			expectResult: reconcile.Result{},
+			postTestChecks: func(t *testing.T, cl client.Client) {
+				assertUploadHost(t, cl, "ns", defaultSFTPHost)
+			},
+		},
+		{
+			name: "reconcile_no_mustgatherpolicy_creates_job",
+			setupEnv: func(t *testing.T) {
+				t.Setenv("OPERATOR_IMAGE", "img")
+			},
+			setupObjects: func() []client.Object {
+				return sftpAllowlistObjects("ns", ptr.To("sftp.example.com"), nil)
+			},
+			interceptors: func() interceptClient { return interceptClient{} },
+			expectError:  false,
+			expectResult: reconcile.Result{},
+			postTestChecks: func(t *testing.T, cl client.Client) {
+				assertUploadHost(t, cl, "ns", "sftp.example.com")
+			},
+		},
+		{
+			name: "reconcile_mustgatherpolicy_without_upload_targets_rejects",
+			setupEnv: func(t *testing.T) {
+				t.Setenv("OPERATOR_IMAGE", "img")
+			},
+			setupObjects: func() []client.Object {
+				policy := &mustgatherv1alpha1.MustGatherPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: mustGatherPolicyName},
+					Spec:       &mustgatherv1alpha1.MustGatherPolicySpec{},
+				}
+				return sftpAllowlistObjects("ns", ptr.To("sftp.example.com"), policy)
+			},
+			interceptors: func() interceptClient { return interceptClient{} },
+			expectError:  false,
+			expectResult: reconcile.Result{},
+			postTestChecks: func(t *testing.T, cl client.Client) {
+				assertAllowlistRejected(t, cl, "ns")
+			},
+		},
+		{
+			name: "reconcile_mustgatherpolicy_crd_not_served_creates_job",
+			setupEnv: func(t *testing.T) {
+				t.Setenv("OPERATOR_IMAGE", "img")
+			},
+			setupObjects: func() []client.Object {
+				return sftpAllowlistObjects("ns", ptr.To("sftp.example.com"), nil)
+			},
+			interceptors: func() interceptClient {
+				return interceptClient{
+					onGet: func(ctx context.Context, key client.ObjectKey, obj client.Object) error {
+						if _, ok := obj.(*mustgatherv1alpha1.MustGatherPolicy); ok {
+							return &apimeta.NoKindMatchError{
+								GroupKind: schema.GroupKind{Group: "operator.openshift.io", Kind: "MustGatherPolicy"},
+							}
+						}
+						return nil
+					},
+				}
+			},
+			expectError:  false,
+			expectResult: reconcile.Result{},
+			postTestChecks: func(t *testing.T, cl client.Client) {
+				assertUploadHost(t, cl, "ns", "sftp.example.com")
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1677,6 +1788,7 @@ func TestReconcile(t *testing.T) {
 			}
 			_ = batchv1.AddToScheme(s)
 			_ = mustgatherv1.AddToScheme(s)
+			_ = addMustGatherPolicyToScheme(s)
 			_ = configv1.AddToScheme(s)
 			_ = imagev1.Install(s)
 
@@ -1922,9 +2034,96 @@ func createServiceAccountObject() *corev1.ServiceAccount {
 	}
 }
 
+func allowSFTPHosts(hosts ...string) *mustgatherv1alpha1.MustGatherPolicy {
+	return &mustgatherv1alpha1.MustGatherPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: mustGatherPolicyName},
+		Spec: &mustgatherv1alpha1.MustGatherPolicySpec{
+			UploadTargets: &mustgatherv1alpha1.UploadTargetPolicy{
+				AllowedTypes: []mustgatherv1alpha1.UploadType{mustgatherv1alpha1.UploadTypeSFTP},
+				SFTP:         &mustgatherv1alpha1.SFTPUploadTargetPolicy{AllowedHosts: hosts},
+			},
+		},
+	}
+}
+
+func sftpAllowlistObjects(namespace string, host *string, policy *mustgatherv1alpha1.MustGatherPolicy) []client.Object {
+	mg := &mustgatherv1.MustGather{
+		ObjectMeta: metav1.ObjectMeta{Name: "example-mustgather", Namespace: namespace, Finalizers: []string{mustGatherFinalizer}},
+		Spec: mustgatherv1.MustGatherSpec{
+			ServiceAccountName: "default",
+			UploadTarget: &mustgatherv1.UploadTargetSpec{
+				Type: mustgatherv1.UploadTypeSFTP,
+				SFTP: &mustgatherv1.SFTPSpec{
+					Host:                           host,
+					CaseID:                         "12345678",
+					CaseManagementAccountSecretRef: corev1.LocalObjectReference{Name: "secret"},
+				},
+			},
+		},
+	}
+	userSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "secret", Namespace: namespace},
+		Data: map[string][]byte{
+			"username": []byte("testuser"),
+			"password": []byte("testpass"),
+		},
+	}
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: namespace}}
+	cv := &configv1.ClusterVersion{
+		ObjectMeta: metav1.ObjectMeta{Name: "version"},
+		Status:     configv1.ClusterVersionStatus{History: []configv1.UpdateHistory{{State: "Completed", Version: "1.2.3"}}},
+	}
+	objects := []client.Object{mg, userSecret, sa, cv}
+	if policy != nil {
+		objects = append(objects, policy)
+	}
+	return objects
+}
+
+func assertAllowlistRejected(t *testing.T, cl client.Client, namespace string) {
+	t.Helper()
+	out := &mustgatherv1.MustGather{}
+	if getErr := cl.Get(context.TODO(), types.NamespacedName{Name: "example-mustgather", Namespace: namespace}, out); getErr != nil {
+		t.Fatalf("failed to get mustgather: %v", getErr)
+	}
+	if ptr.Deref(out.Status.Status, "") != "Failed" {
+		t.Fatalf("expected status Failed, got %s", ptr.Deref(out.Status.Status, ""))
+	}
+	if !ptr.Deref(out.Status.Completed, false) {
+		t.Fatalf("expected Completed to be true")
+	}
+	if !strings.Contains(ptr.Deref(out.Status.Reason, ""), ValidationSFTPHostAllowlist) {
+		t.Fatalf("expected reason to mention allowlist validation, got %q", ptr.Deref(out.Status.Reason, ""))
+	}
+	job := &batchv1.Job{}
+	if err := cl.Get(context.TODO(), types.NamespacedName{Namespace: namespace, Name: "example-mustgather"}, job); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected job not to be created, got err=%v job=%v", err, job)
+	}
+}
+
+func assertUploadHost(t *testing.T, cl client.Client, namespace, wantHost string) {
+	t.Helper()
+	job := &batchv1.Job{}
+	if err := cl.Get(context.TODO(), types.NamespacedName{Namespace: namespace, Name: "example-mustgather"}, job); err != nil {
+		t.Fatalf("expected job to be created, got error: %v", err)
+	}
+	for _, container := range job.Spec.Template.Spec.Containers {
+		if container.Name != "upload" {
+			continue
+		}
+		for _, env := range container.Env {
+			if env.Name == uploadEnvHost && env.Value == wantHost {
+				return
+			}
+		}
+	}
+	t.Fatalf("expected upload container host %q", wantHost)
+}
+
 func generateFakeClient(objs ...runtime.Object) (client.Client, *runtime.Scheme) {
 	s := scheme.Scheme
 	s.AddKnownTypes(mustgatherv1.GroupVersion, &mustgatherv1.MustGather{})
+	_ = addMustGatherPolicyToScheme(s)
 	cl := fake.NewClientBuilder().WithScheme(s).WithRuntimeObjects(objs...).WithStatusSubresource(&mustgatherv1.MustGather{}).Build()
 	return cl, s
 }
@@ -1935,6 +2134,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 	s := runtime.NewScheme()
 	_ = corev1.AddToScheme(s)
 	_ = mustgatherv1.AddToScheme(s)
+	_ = addMustGatherPolicyToScheme(s)
 	_ = batchv1.AddToScheme(s)
 	if err := networkingv1.AddToScheme(s); err != nil {
 		t.Fatal(err)

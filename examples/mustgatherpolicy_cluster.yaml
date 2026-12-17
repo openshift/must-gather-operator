@@ -1,3 +1,7 @@
+# Opt-in cluster allowlist. With this object present, a MustGather may upload
+# only to a host listed in allowedHosts. An omitted MustGather host uses
+# sftp.access.redhat.com, so that name must be listed to keep the default.
+# Omitting spec.uploadTargets permits no upload destination.
 apiVersion: operator.openshift.io/v1alpha1
 kind: MustGatherPolicy
 metadata:

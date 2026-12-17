@@ -28,6 +28,7 @@ import (
 	"github.com/go-logr/logr"
 	imagev1 "github.com/openshift/api/image/v1"
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
+	mustgatherv1alpha1 "github.com/openshift/must-gather-operator/api/v1alpha1"
 	"github.com/openshift/must-gather-operator/pkg/localmetrics"
 	"github.com/openshift/must-gather-operator/pkg/mustgatherutil"
 	"github.com/redhat-cop/operator-utils/pkg/util"
@@ -264,6 +265,25 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 
 		// look up user secret
 		if instance.Spec.UploadTarget != nil && instance.Spec.UploadTarget.SFTP != nil && instance.Spec.UploadTarget.SFTP.CaseManagementAccountSecretRef.Name != "" {
+			// Enforce MustGatherPolicy before reading the Secret or dialing SFTP.
+			policy := &mustgatherv1alpha1.MustGatherPolicy{}
+			policyErr := r.GetClient().Get(ctx, types.NamespacedName{Name: mustGatherPolicyName}, policy)
+			if policyErr != nil {
+				// NotFound (no object) or NoMatch (CRD/kind not served yet) leaves
+				// the allowlist opt-in. Other errors requeue.
+				if errors.IsNotFound(policyErr) || apimeta.IsNoMatchError(policyErr) {
+					policy = nil
+				} else {
+					reqLogger.Error(policyErr, "error getting MustGatherPolicy", "name", mustGatherPolicyName)
+					return reconcile.Result{Requeue: true}, policyErr
+				}
+			}
+			effectiveHost := effectiveSFTPHost(instance.Spec.UploadTarget.SFTP)
+			if allowlistErr := validateSFTPHostAllowlist(policy, effectiveHost); allowlistErr != nil {
+				reqLogger.Error(allowlistErr, "SFTP host allowlist validation failed", "host", effectiveHost)
+				return r.setValidationFailureStatus(ctx, reqLogger, instance, ValidationSFTPHostAllowlist, allowlistErr)
+			}
+
 			secretName := instance.Spec.UploadTarget.SFTP.CaseManagementAccountSecretRef.Name
 			userSecret := &corev1.Secret{}
 			err = r.GetClient().Get(ctx, types.NamespacedName{
@@ -302,7 +322,7 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 				reqLogger,
 				string(username),
 				string(password),
-				derefString(instance.Spec.UploadTarget.SFTP.Host),
+				effectiveHost,
 			)
 			if validationErr != nil {
 				reqLogger.Error(validationErr, "SFTP credential validation failed")

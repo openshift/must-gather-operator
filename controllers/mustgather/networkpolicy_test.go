@@ -495,7 +495,7 @@ func TestPolicyInputErrorStatus(t *testing.T) {
 func newNetworkPolicyTestReconciler(t *testing.T, objects []client.Object, interceptor interceptClient) *MustGatherReconciler {
 	t.Helper()
 	s := runtime.NewScheme()
-	for _, register := range []func(*runtime.Scheme) error{scheme.AddToScheme, configv1.AddToScheme, mustgatherv1.AddToScheme} {
+	for _, register := range []func(*runtime.Scheme) error{scheme.AddToScheme, configv1.AddToScheme, mustgatherv1.AddToScheme, addMustGatherPolicyToScheme} {
 		if err := register(s); err != nil {
 			t.Fatal(err)
 		}
