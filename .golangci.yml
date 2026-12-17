@@ -71,20 +71,13 @@ linters:
           list-mode: lax
           files:
             - "$all"
-            - "!**/main.go"
             - "!**/test/**/*.go"
             - "!**/api/v1alpha1/**/*.go"
-            # MustGatherPolicy is served only as v1alpha1. The allowlist
-            # reconciler is the exception to prefer-v1-api.
-            - "!**/controllers/mustgather/policy_allowlist.go"
-            - "!**/controllers/mustgather/policy_allowlist_test.go"
-            - "!**/controllers/mustgather/mustgather_controller.go"
-            - "!**/controllers/mustgather/mustgather_controller_test.go"
-            - "!**/controllers/mustgather/networkpolicy_test.go"
-            - "!**/controllers/mustgather/predicates_test.go"
+            # Other exceptions (e.g. MustGatherPolicy, served only as
+            # v1alpha1) use a //nolint:depguard comment on the import.
           deny:
             - pkg: github.com/openshift/must-gather-operator/api/v1alpha1
-              desc: v1alpha1 is deprecated; use api/v1 (main.go and E2E may register both)
+              desc: use api/v1 for MustGather as v1alpha1 is deprecated; use api/v1alpha1 only for MustGatherPolicy 
         test-libs:
           list-mode: lax
           files:
