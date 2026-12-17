@@ -362,6 +362,7 @@ func TestMapMustGatherPolicy(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: "ns-a"},
 		Status:     &mustgatherv1.MustGatherStatus{Completed: ptr.To(true)},
 	}
+	// A request whose Job already exists is still enqueued; only completion filters.
 	running := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "running", Namespace: "ns-b"}}
 	runningJob := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "running", Namespace: "ns-b"}}
 	r := newTestReconciler(t, []client.Object{mgA, mgB, completed, running, runningJob}, interceptClient{})
@@ -371,6 +372,7 @@ func TestMapMustGatherPolicy(t *testing.T) {
 	want := []reconcile.Request{
 		{NamespacedName: types.NamespacedName{Name: "a", Namespace: "ns-a"}},
 		{NamespacedName: types.NamespacedName{Name: "b", Namespace: "ns-b"}},
+		{NamespacedName: types.NamespacedName{Name: "running", Namespace: "ns-b"}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %#v, want %#v", got, want)

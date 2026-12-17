@@ -584,10 +584,13 @@ func (r *MustGatherReconciler) mustGatherPolicyReader() client.Reader {
 	return r.GetClient()
 }
 
-// mapMustGatherPolicy enqueues MustGathers that have not yet honored the allowlist.
-// That check runs once, on the reconcile that creates the Job. Completed requests
-// and requests that already have a Job keep the decision from that reconcile.
-// The default handler would reconcile a MustGather named cluster.
+// mapMustGatherPolicy enqueues MustGathers that have not completed. A completed
+// request keeps the allowlist decision made on the reconcile that created its
+// Job, and re-running it would either repeat a collection or retry a rejection
+// that is already recorded. Status is the only filter: an enqueued request whose
+// Job already exists takes the Job-exists path in Reconcile and does not
+// re-evaluate the allowlist. The default handler would reconcile a MustGather
+// named cluster.
 func (r *MustGatherReconciler) mapMustGatherPolicy(ctx context.Context, obj client.Object) []reconcile.Request {
 	if obj == nil || obj.GetName() != mustGatherPolicyName {
 		return nil
@@ -603,17 +606,7 @@ func (r *MustGatherReconciler) mapMustGatherPolicy(ctx context.Context, obj clie
 		if item.Status != nil && ptr.Deref(item.Status.Completed, false) {
 			continue
 		}
-		job := &batchv1.Job{}
-		err := r.GetClient().Get(ctx, types.NamespacedName{Name: item.Name, Namespace: item.Namespace}, job)
-		if err == nil {
-			continue
-		}
-		if !errors.IsNotFound(err) {
-			logf.Log.Error(err, "unable to look up Job for MustGatherPolicy event", "namespace", item.Namespace, "name", item.Name)
-		}
-		reqs = append(reqs, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: item.Name, Namespace: item.Namespace},
-		})
+		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(item)})
 	}
 	slices.SortFunc(reqs, func(a, b reconcile.Request) int {
 		if c := strings.Compare(a.Namespace, b.Namespace); c != 0 {

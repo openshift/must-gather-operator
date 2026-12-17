@@ -3013,7 +3013,7 @@ func Test_buildJobFailureReason(t *testing.T) {
 func newTestReconciler(t *testing.T, objects []client.Object, interceptor interceptClient) *MustGatherReconciler {
 	t.Helper()
 	s := runtime.NewScheme()
-	for _, register := range []func(*runtime.Scheme) error{scheme.AddToScheme, configv1.AddToScheme, mustgatherv1.AddToScheme} {
+	for _, register := range []func(*runtime.Scheme) error{scheme.AddToScheme, configv1.AddToScheme, mustgatherv1.AddToScheme, mustgatherv1alpha1.AddToScheme} {
 		if err := register(s); err != nil {
 			t.Fatal(err)
 		}
