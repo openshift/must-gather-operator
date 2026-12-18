@@ -120,7 +120,7 @@ type MustGatherStatus struct {
 
 Implements `ConditionsAware` interface via `GetConditions()`/`SetConditions()` (from `operator-utils`).
 
-Status subresource enabled via `+kubebuilder:subresource:status`. The `v1` schema requires `completed` when status is present. `SetConditions()` initializes it to false on the first status write. Conditions use `patchStrategy:"merge"` with `patchMergeKey:"type"`. Controller uses `apimeta.SetStatusCondition`. New condition types should follow CamelCase naming.
+Status subresource enabled via `+kubebuilder:subresource:status`. The `v1` schema requires `completed` when status is present. The SFTP policy reconciliation path initializes an unset completed value to false when recording its policy decision. Conditions use `patchStrategy:"merge"` with `patchMergeKey:"type"`. Controller uses `apimeta.SetStatusCondition`. New condition types should follow CamelCase naming.
 
 `observedGeneration` (`*int64`) is the MustGather generation the controller last reconciled. `inheritsPolicy` (`*InheritedPolicy`) embeds `corev1.ObjectReference` and keeps the policy's `observedGeneration` beside it. When an SFTP upload is evaluated against a MustGatherPolicy, the controller records `apiVersion`, `kind`, `name`, `uid`, and `resourceVersion`, and leaves `namespace` and `fieldPath` empty. Both fields are optional on `v1` and `v1alpha1`. They stay unset when no policy applies. The reconciler writes `inheritsPolicy` from that observed object and does not write `observedGeneration`.
 

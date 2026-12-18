@@ -158,23 +158,14 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		return reconcile.Result{}, nil
 	}
 
-	// Completed requests may still need a cleanup retry.
-	if instance.Status != nil && ptr.Deref(instance.Status.Completed, false) {
-		if !ptr.Deref(instance.Spec.RetainResourcesOnCompletion, false) {
-			if err := r.cleanupMustGatherResources(ctx, reqLogger, instance); err != nil {
-				return r.ManageError(ctx, instance, err)
-			}
-		}
-		return reconcile.Result{}, nil
-	}
-
 	// Add finalizer for this CR
 	if !slices.Contains(instance.GetFinalizers(), mustGatherFinalizer) {
 		return reconcile.Result{}, r.addFinalizer(ctx, reqLogger, instance)
 	}
 
-	// Reject the operator's own ServiceAccount for active requests, including
-	// requests with an existing Job.
+	// Reject the operator's own service account before any other validation.
+	// This runs on every reconcile (even if a Job already exists) so that
+	// pre-existing CRs created before this check was introduced are flagged.
 	saName := instance.Spec.ServiceAccountName
 
 	if instance.Namespace == r.OperatorNamespace && saName == r.OperatorServiceAccountName {
@@ -244,6 +235,11 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 
 		// look up user secret
 		if instance.Spec.UploadTarget != nil && instance.Spec.UploadTarget.SFTP != nil && instance.Spec.UploadTarget.SFTP.CaseManagementAccountSecretRef.Name != "" {
+			// A rejected upload remains terminal after the policy changes.
+			if status := instance.Status; status != nil && ptr.Deref(status.Completed, false) &&
+				strings.HasPrefix(ptr.Deref(status.Reason, ""), ValidationSFTPHostAllowlist+" validation failed: ") {
+				return reconcile.Result{}, nil
+			}
 			// Enforce MustGatherPolicy before reading the Secret or dialing SFTP.
 			// Read from the API server so a missing CRD returns NoMatch without
 			// starting an informer and waiting for its first list.
@@ -266,6 +262,10 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			// revision recorded for that Job.
 			if instance.Status == nil {
 				instance.Status = &mustgatherv1.MustGatherStatus{}
+			}
+			// The v1 schema requires completed when persisting the policy decision.
+			if instance.Status.Completed == nil {
+				instance.Status.Completed = ptr.To(false)
 			}
 			instance.Status.InheritsPolicy = inheritedPolicyFrom(policy)
 			effectiveHost := effectiveSFTPHost(instance.Spec.UploadTarget.SFTP)
