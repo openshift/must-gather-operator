@@ -3010,6 +3010,88 @@ func Test_buildJobFailureReason(t *testing.T) {
 	}
 }
 
+// TestReconcileSetsObservedGeneration covers the status writes that end a
+// reconcile: the success path (Job created), the terminal validation failure
+// path, and the Job completion path. Each must persist
+// status.observedGeneration from metadata.generation.
+func TestReconcileSetsObservedGeneration(t *testing.T) {
+	const (
+		name      = "example-mustgather"
+		namespace = "ns"
+		gen       = int64(4)
+	)
+
+	newMustGather := func() *mustgatherv1.MustGather {
+		return &mustgatherv1.MustGather{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       name,
+				Namespace:  namespace,
+				Generation: gen,
+				Finalizers: []string{mustGatherFinalizer},
+			},
+			Spec: mustgatherv1.MustGatherSpec{ServiceAccountName: "default"},
+		}
+	}
+	serviceAccount := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: namespace},
+	}
+
+	tests := []struct {
+		name        string
+		objects     func() []client.Object
+		expectError bool
+	}{
+		{
+			name: "job_created_success_path",
+			objects: func() []client.Object {
+				return []client.Object{newMustGather(), serviceAccount.DeepCopy()}
+			},
+		},
+		{
+			name: "validation_failure_path",
+			objects: func() []client.Object {
+				// No ServiceAccount: terminal validation failure.
+				return []client.Object{newMustGather()}
+			},
+		},
+		{
+			name: "job_completion_path",
+			objects: func() []client.Object {
+				mg := newMustGather()
+				job := &batchv1.Job{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+					Status:     batchv1.JobStatus{Succeeded: 1},
+				}
+				return []client.Object{mg, serviceAccount.DeepCopy(), job}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OPERATOR_IMAGE", "img")
+			t.Setenv("DEFAULT_MUST_GATHER_IMAGE", "gather:test")
+
+			r := newTestReconciler(t, tt.objects(), interceptClient{})
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: namespace}}
+			if _, err := r.Reconcile(context.TODO(), req); (err != nil) != tt.expectError {
+				t.Fatalf("Reconcile() error = %v, expectError %v", err, tt.expectError)
+			}
+
+			out := &mustgatherv1.MustGather{}
+			if err := r.GetClient().Get(context.TODO(), req.NamespacedName, out); err != nil {
+				t.Fatal(err)
+			}
+			if out.Status == nil || out.Status.ObservedGeneration == nil {
+				t.Fatalf("status.observedGeneration not set, status = %#v", out.Status)
+			}
+			if *out.Status.ObservedGeneration != gen {
+				t.Fatalf("status.observedGeneration = %d, want %d", *out.Status.ObservedGeneration, gen)
+			}
+		})
+	}
+}
+
 func newTestReconciler(t *testing.T, objects []client.Object, interceptor interceptClient) *MustGatherReconciler {
 	t.Helper()
 	s := runtime.NewScheme()
