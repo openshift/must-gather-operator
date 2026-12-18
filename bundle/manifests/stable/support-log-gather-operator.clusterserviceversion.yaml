@@ -183,6 +183,22 @@ spec:
                 - list
                 - watch
             - apiGroups:
+                - operator.openshift.io
+              resources:
+                - mustgatherpolicies/status
+              verbs:
+                - get
+                - patch
+                - update
+            - apiGroups:
+                - storage.k8s.io
+              resources:
+                - storageclasses
+              verbs:
+                - get
+                - list
+                - watch
+            - apiGroups:
                 - config.openshift.io
               resources:
                 - clusterversions
