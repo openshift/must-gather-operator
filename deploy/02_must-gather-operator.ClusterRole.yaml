@@ -63,6 +63,15 @@ rules:
       - mustgathers/status
     verbs:
       - "*"
+  # MustGatherPolicy singleton. The reconciler reads the cluster object to enforce uploadTargets.
+  - apiGroups:
+      - operator.openshift.io
+    resources:
+      - mustgatherpolicies
+    verbs:
+      - get
+      - list
+      - watch
   - apiGroups:
       - "batch"
     resources:
