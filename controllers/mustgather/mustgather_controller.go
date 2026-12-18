@@ -143,6 +143,8 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		return reconcile.Result{}, nil
 	}
 
+	setObservedGeneration(instance)
+
 	// Add finalizer for this CR
 	if !slices.Contains(instance.GetFinalizers(), mustGatherFinalizer) {
 		return reconcile.Result{}, r.addFinalizer(ctx, reqLogger, instance)
@@ -319,7 +321,13 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 
 }
 
+// setObservedGeneration records the generation of the MustGather being reconciled.
+func setObservedGeneration(instance *mustgatherv1alpha1.MustGather) {
+	instance.Status.ObservedGeneration = ToPtr(instance.GetGeneration())
+}
+
 func (r *MustGatherReconciler) handleJobCompletion(ctx context.Context, reqLogger logr.Logger, instance *mustgatherv1alpha1.MustGather, status string, reason string) (reconcile.Result, error) {
+	setObservedGeneration(instance)
 	instance.Status.Status = status
 	instance.Status.Completed = true
 	instance.Status.Reason = reason
@@ -340,6 +348,7 @@ func (r *MustGatherReconciler) handleJobCompletion(ctx context.Context, reqLogge
 }
 
 func (r *MustGatherReconciler) updateStatus(ctx context.Context, instance *mustgatherv1alpha1.MustGather, job *batchv1.Job) (reconcile.Result, error) {
+	setObservedGeneration(instance)
 	instance.Status.Completed = !job.Status.CompletionTime.IsZero()
 
 	return r.ManageSuccess(ctx, instance)
@@ -359,6 +368,7 @@ func (r *MustGatherReconciler) setValidationFailureStatus(
 ) (reconcile.Result, error) {
 	errorMessage := fmt.Sprintf("%s validation failed: %v", validationType, validationErr)
 
+	setObservedGeneration(instance)
 	instance.Status.Status = "Failed"
 	instance.Status.Completed = true
 	instance.Status.Reason = errorMessage
