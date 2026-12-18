@@ -9,25 +9,19 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	configv1 "github.com/openshift/api/config/v1"
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
-	"github.com/redhat-cop/operator-utils/pkg/util"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -55,7 +49,7 @@ func TestCleanupUploadNetworkPolicy(t *testing.T) {
 				objects = append(objects, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: mg.Name, Namespace: mg.Namespace, UID: "foreign"}})
 			}
 			deleted := false
-			r := newNetworkPolicyTestReconciler(t, objects, interceptClient{
+			r := newTestReconciler(t, objects, interceptClient{
 				onGet: func(_ context.Context, _ client.ObjectKey, obj client.Object) error {
 					if _, ok := obj.(*networkingv1.NetworkPolicy); ok && scenario == "get failure" {
 						return errors.New("unavailable")
@@ -137,7 +131,7 @@ func TestNetworkPolicyLifecycle(t *testing.T) {
 				objects = append(objects, job)
 			}
 			failOnce := scenario == "cleanup retry"
-			r := newNetworkPolicyTestReconciler(t, objects, interceptClient{
+			r := newTestReconciler(t, objects, interceptClient{
 				onCreate: func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
 					t.Fatalf("finished request creates %T", obj)
 					return nil
@@ -201,7 +195,7 @@ func TestActiveJobPolicyRepair(t *testing.T) {
 				policy.Spec.Egress = nil
 				objects = append(objects, policy)
 			}
-			r := newNetworkPolicyTestReconciler(t, objects, interceptClient{})
+			r := newTestReconciler(t, objects, interceptClient{})
 			if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(mg)}); err != nil {
 				t.Fatal(err)
 			}
@@ -339,7 +333,7 @@ func TestUploadPolicyOwnershipAndDrift(t *testing.T) {
 				objects = append(objects, existing)
 			}
 			updates := 0
-			r := newNetworkPolicyTestReconciler(t, objects, interceptClient{
+			r := newTestReconciler(t, objects, interceptClient{
 				onCreate: func(_ context.Context, _ client.Object, _ ...client.CreateOption) error {
 					if scenario == "create failure" {
 						return errors.New("unavailable")
@@ -410,7 +404,7 @@ func TestReconcileRequiresUploadPolicy(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		mg := networkPolicyRequest("request", "host:2222")
 		baselineCreated, uploadCreated, jobCreated := false, false, false
-		r := newNetworkPolicyTestReconciler(t, []client.Object{mg, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "gather", Namespace: "ns"}}, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "creds", Namespace: "ns"}, Data: map[string][]byte{"username": []byte("user"), "password": []byte("password")}}}, interceptClient{
+		r := newTestReconciler(t, []client.Object{mg, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "gather", Namespace: "ns"}}, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "creds", Namespace: "ns"}, Data: map[string][]byte{"username": []byte("user"), "password": []byte("password")}}}, interceptClient{
 			onCreate: func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
 				switch p := obj.(type) {
 				case *networkingv1.NetworkPolicy:
@@ -455,7 +449,7 @@ func TestPolicyInputErrorStatus(t *testing.T) {
 				mg.Spec.UploadTarget = nil
 				t.Setenv("HTTP_PROXY", "http://user:secret@proxy:bad")
 			}
-			r := newNetworkPolicyTestReconciler(t, []client.Object{mg}, interceptor)
+			r := newTestReconciler(t, []client.Object{mg}, interceptor)
 			result, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(mg)})
 			if scenario != "immutable" {
 				if err == nil {
@@ -489,21 +483,6 @@ func TestPolicyInputErrorStatus(t *testing.T) {
 				t.Fatal("missing warning event")
 			}
 		})
-	}
-}
-
-func newNetworkPolicyTestReconciler(t *testing.T, objects []client.Object, interceptor interceptClient) *MustGatherReconciler {
-	t.Helper()
-	s := runtime.NewScheme()
-	for _, register := range []func(*runtime.Scheme) error{scheme.AddToScheme, configv1.AddToScheme, mustgatherv1.AddToScheme} {
-		if err := register(s); err != nil {
-			t.Fatal(err)
-		}
-	}
-	interceptor.Client = fake.NewClientBuilder().WithScheme(s).WithObjects(objects...).WithStatusSubresource(&mustgatherv1.MustGather{}).Build()
-	return &MustGatherReconciler{
-		ReconcilerBase:         util.NewReconcilerBase(interceptor, s, &rest.Config{}, record.NewFakeRecorder(100), nil),
-		DefaultMustGatherImage: "gather:test", OperatorNamespace: "operator", OperatorServiceAccountName: "operator",
 	}
 }
 
@@ -593,7 +572,7 @@ func TestEnsureBaselineNetworkPolicy(t *testing.T) {
 					return nil
 				},
 			}
-			r := newNetworkPolicyTestReconciler(t, objects, interceptor)
+			r := newTestReconciler(t, objects, interceptor)
 			err := r.ensureBaselineNetworkPolicy(ctx, "ns")
 			wantErr := scenario == "foreign" || scenario == "drift" || scenario == "owner" || scenario == "create error" || scenario == "get error"
 			if (err != nil) != wantErr {
@@ -620,7 +599,7 @@ func TestReconcileRequiresBaseline(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		mg := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "gather", Namespace: "ns", UID: "request", Finalizers: []string{mustGatherFinalizer}}, Spec: mustgatherv1.MustGatherSpec{ServiceAccountName: "gather"}}
 		policyCreated, jobCreated := false, false
-		r := newNetworkPolicyTestReconciler(t, []client.Object{mg, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "gather", Namespace: "ns"}}}, interceptClient{
+		r := newTestReconciler(t, []client.Object{mg, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "gather", Namespace: "ns"}}}, interceptClient{
 			onCreate: func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
 				switch obj.(type) {
 				case *networkingv1.NetworkPolicy:
@@ -648,7 +627,7 @@ func TestMapNetworkPolicy(t *testing.T) {
 	mgA := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "mg-b", Namespace: "ns", UID: "uid-b"}}
 	mgB := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "mg-a", Namespace: "ns", UID: "uid-a"}}
 	mgOtherNS := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "mg-other", Namespace: "other", UID: "uid-other"}}
-	r := newNetworkPolicyTestReconciler(t, []client.Object{mgA, mgB, mgOtherNS}, interceptClient{})
+	r := newTestReconciler(t, []client.Object{mgA, mgB, mgOtherNS}, interceptClient{})
 
 	t.Run("baseline enqueues mustgathers in the same namespace", func(t *testing.T) {
 		got := r.mapNetworkPolicy(context.Background(), baselineNetworkPolicy("ns"))
@@ -707,7 +686,7 @@ func TestMapNetworkPolicy(t *testing.T) {
 	})
 
 	t.Run("list failure enqueues nothing", func(t *testing.T) {
-		failing := newNetworkPolicyTestReconciler(t, []client.Object{mgA}, interceptClient{
+		failing := newTestReconciler(t, []client.Object{mgA}, interceptClient{
 			onList: func(context.Context, client.ObjectList, ...client.ListOption) error {
 				return errors.New("list failed")
 			},
@@ -721,7 +700,7 @@ func TestMapNetworkPolicy(t *testing.T) {
 func TestCompletedRequestDoesNotCreateJob(t *testing.T) {
 	for _, retain := range []bool{false, true} {
 		mg := &mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: "ns", UID: "request"}, Spec: mustgatherv1.MustGatherSpec{RetainResourcesOnCompletion: ptr.To(retain)}, Status: &mustgatherv1.MustGatherStatus{Completed: ptr.To(true)}}
-		r := newNetworkPolicyTestReconciler(t, []client.Object{mg}, interceptClient{onCreate: func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
+		r := newTestReconciler(t, []client.Object{mg}, interceptClient{onCreate: func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
 			t.Fatalf("completed request created %T", obj)
 			return nil
 		}})

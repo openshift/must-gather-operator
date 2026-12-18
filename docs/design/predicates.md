@@ -14,12 +14,14 @@
 - Owned trusted-CA ConfigMap events are filtered to the configured ConfigMap name (`isNameEquals`). Other ConfigMaps in the namespace do not reconcile MustGather.
 - Predicates use `reflect.DeepEqual` on the relevant sub-object (Job status, finalizer slice).
 - Owned NetworkPolicy deletion, spec changes, management-marker changes and owner-reference changes enqueue reconciliation. Create/generic events and unrelated metadata changes are ignored. Specs use semantic equality; policy status/resourceVersion-only changes cannot form a feedback loop.
+- MustGatherPolicy events enqueue only for `metadata.name` `cluster` (`isClusterMustGatherPolicy`). Create and Delete enqueue. Updates enqueue only when `.metadata.generation` changes. Other names and generic events do not. The controller registers this watch only when discovery lists the CRD at setup.
 
 ## Rationale
 
 - MustGather spec is immutable, so generation changes are rare (create, and metadata that bumps generation). Filtering status updates prevents a reconcile storm from condition writes.
 - Job Create is suppressed because the reconciler created the Job and does not need an extra pass until status moves (Active / Succeeded / Failed).
 - Name-equals on the CA ConfigMap avoids watching every ConfigMap in a busy namespace.
+- MustGatherPolicy is a cluster singleton named `cluster`. The watch handler lists MustGathers because the event object is not a MustGather, and it skips only completed ones. It deliberately does not check for an existing Job: that would cost a Get per item to duplicate a check Reconcile makes anyway, and the Job-exists path already keeps a policy edit from retro-applying to a running collection. Generation filtering keeps a metadata-only policy write from enqueueing the whole list.
 - Policy deletion/updates restore an active Job's temporary access. Completed requests only retry cleanup, so a cleanup-triggered delete event cannot repeat collection or recreate the deleted policy. The persistent ownerless namespace baseline is not covered by this owner watch.
 
 ## Trade-offs
