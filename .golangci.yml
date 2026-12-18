@@ -18,6 +18,5 @@ linters:
     rules:
       - linters:
           - kubeapilinter
-        # Only lint api/v1; api/v1alpha1 is excluded intentionally to avoid breaking API changes.
-        # Users with stable version of operator use v1 ONLY.
-        path-except: api/v1/
+        # Lint the stable MustGather API and the v1alpha1 MustGatherPolicy API.
+        path-except: 'api/v1/|api/v1alpha1/mustgatherpolicy_types\.go'

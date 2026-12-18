@@ -5,8 +5,8 @@
 ```text
 must-gather-operator/
 ├── main.go                          # Entrypoint: scheme, manager, metrics server, leader election
-├── api/v1/                          # GA CRD types (primary, storage version)
-├── api/v1alpha1/                    # Deprecated types (still served for compat)
+├── api/v1/                          # GA MustGather types (storage version)
+├── api/v1alpha1/                    # Deprecated MustGather, plus tech-preview MustGatherPolicy
 ├── controllers/mustgather/
 │   ├── mustgather_controller.go     # Single reconciler: Job lifecycle, cleanup, validation
 │   ├── template.go                  # Job spec builder: gather + upload containers, volumes, env
