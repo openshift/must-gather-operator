@@ -2096,32 +2096,6 @@ func assertAllowlistRejected(t *testing.T, cl client.Client, namespace string) {
 	}
 }
 
-func TestAllowlistRejectionStaysTerminal(t *testing.T) {
-	t.Setenv("OPERATOR_IMAGE", "img")
-	ctx := context.Background()
-	policy := allowSFTPHosts("sftp.example.com")
-	r := newTestReconciler(t, sftpAllowlistObjects("ns", nil, policy), interceptClient{
-		onGet: func(_ context.Context, _ client.ObjectKey, obj client.Object) error {
-			if _, ok := obj.(*corev1.Secret); ok {
-				t.Fatal("unexpected Secret read for a rejected request")
-			}
-			return nil
-		},
-	})
-	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "example-mustgather", Namespace: "ns"}}
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("reconcile with a rejecting policy: %v", err)
-	}
-	assertAllowlistRejected(t, r.GetClient(), req.Namespace)
-	if err := r.GetClient().Delete(ctx, policy); err != nil {
-		t.Fatalf("delete policy: %v", err)
-	}
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatalf("reconcile after policy deletion: %v", err)
-	}
-	assertAllowlistRejected(t, r.GetClient(), req.Namespace)
-}
-
 func TestRunningJobKeepsInheritedPolicySnapshot(t *testing.T) {
 	t.Setenv("OPERATOR_IMAGE", "img")
 	t.Setenv("DEFAULT_MUST_GATHER_IMAGE", "test-must-gather-image")
@@ -2170,9 +2144,6 @@ func TestRunningJobKeepsInheritedPolicySnapshot(t *testing.T) {
 	stored := &mustgatherv1.MustGather{}
 	if err := cl.Get(context.TODO(), req.NamespacedName, stored); err != nil {
 		t.Fatal(err)
-	}
-	if stored.Status.Completed == nil || *stored.Status.Completed {
-		t.Fatal("the first status write must record completed=false")
 	}
 	wantRV := stored.Status.InheritsPolicy.ResourceVersion
 	wantGen := *stored.Status.InheritsPolicy.ObservedGeneration

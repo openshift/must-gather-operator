@@ -158,6 +158,12 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		return reconcile.Result{}, nil
 	}
 
+	// Keep a recorded allowlist rejection terminal on subsequent reconciles.
+	if status := instance.Status; status != nil && ptr.Deref(status.Completed, false) &&
+		strings.HasPrefix(ptr.Deref(status.Reason, ""), ValidationSFTPHostAllowlist+" validation failed: ") {
+		return reconcile.Result{}, nil
+	}
+
 	// Add finalizer for this CR
 	if !slices.Contains(instance.GetFinalizers(), mustGatherFinalizer) {
 		return reconcile.Result{}, r.addFinalizer(ctx, reqLogger, instance)
@@ -235,11 +241,6 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 
 		// look up user secret
 		if instance.Spec.UploadTarget != nil && instance.Spec.UploadTarget.SFTP != nil && instance.Spec.UploadTarget.SFTP.CaseManagementAccountSecretRef.Name != "" {
-			// A rejected upload remains terminal after the policy changes.
-			if status := instance.Status; status != nil && ptr.Deref(status.Completed, false) &&
-				strings.HasPrefix(ptr.Deref(status.Reason, ""), ValidationSFTPHostAllowlist+" validation failed: ") {
-				return reconcile.Result{}, nil
-			}
 			// Enforce MustGatherPolicy before reading the Secret or dialing SFTP.
 			// Read from the API server so a missing CRD returns NoMatch without
 			// starting an informer and waiting for its first list.
