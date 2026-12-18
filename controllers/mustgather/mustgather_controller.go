@@ -164,6 +164,9 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		return reconcile.Result{}, nil
 	}
 
+	// Record the generation this reconcile observed.
+	setObservedGeneration(instance)
+
 	// Add finalizer for this CR
 	if !slices.Contains(instance.GetFinalizers(), mustGatherFinalizer) {
 		return reconcile.Result{}, r.addFinalizer(ctx, reqLogger, instance)
@@ -363,10 +366,21 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 
 }
 
-func (r *MustGatherReconciler) handleJobCompletion(ctx context.Context, reqLogger logr.Logger, instance *mustgatherv1.MustGather, status string, reason string) (reconcile.Result, error) {
+// setObservedGeneration records metadata.generation of the MustGather being
+// reconciled in status.observedGeneration, allocating the status if needed.
+func setObservedGeneration(instance *mustgatherv1.MustGather) {
 	if instance.Status == nil {
 		instance.Status = &mustgatherv1.MustGatherStatus{}
 	}
+	// The v1 schema requires completed on status updates.
+	if instance.Status.Completed == nil {
+		instance.Status.Completed = ptr.To(false)
+	}
+	instance.Status.ObservedGeneration = ptr.To(instance.GetGeneration())
+}
+
+func (r *MustGatherReconciler) handleJobCompletion(ctx context.Context, reqLogger logr.Logger, instance *mustgatherv1.MustGather, status string, reason string) (reconcile.Result, error) {
+	setObservedGeneration(instance)
 	instance.Status.Status = ptr.To(status)
 	instance.Status.Completed = ptr.To(true)
 	instance.Status.Reason = ptr.To(reason)
@@ -387,9 +401,7 @@ func (r *MustGatherReconciler) handleJobCompletion(ctx context.Context, reqLogge
 }
 
 func (r *MustGatherReconciler) updateStatus(ctx context.Context, instance *mustgatherv1.MustGather, job *batchv1.Job) (reconcile.Result, error) {
-	if instance.Status == nil {
-		instance.Status = &mustgatherv1.MustGatherStatus{}
-	}
+	setObservedGeneration(instance)
 	instance.Status.Completed = ptr.To(!job.Status.CompletionTime.IsZero())
 
 	return r.ManageSuccess(ctx, instance)
@@ -409,9 +421,7 @@ func (r *MustGatherReconciler) setValidationFailureStatus(
 ) (reconcile.Result, error) {
 	errorMessage := fmt.Sprintf("%s validation failed: %v", validationType, validationErr)
 
-	if instance.Status == nil {
-		instance.Status = &mustgatherv1.MustGatherStatus{}
-	}
+	setObservedGeneration(instance)
 	instance.Status.Status = ptr.To("Failed")
 	instance.Status.Completed = ptr.To(true)
 	instance.Status.Reason = ptr.To(errorMessage)
