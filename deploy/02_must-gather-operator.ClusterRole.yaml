@@ -63,11 +63,42 @@ rules:
       - mustgathers/status
     verbs:
       - "*"
-  # MustGatherPolicy singleton. The reconciler reads the cluster object to enforce uploadTargets.
+  # MustGatherPolicy singleton. The reconciler reads the cluster object to enforce
+  # uploadTargets and to provision the managed storage it declares.
   - apiGroups:
       - operator.openshift.io
     resources:
       - mustgatherpolicies
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - operator.openshift.io
+    resources:
+      - mustgatherpolicies/status
+    verbs:
+      - get
+      - update
+      - patch
+  # Policy-managed storage: claims provisioned for MustGather runs, and the
+  # StorageClass lookup that decides whether a size increase can be applied.
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumeclaims
+    verbs:
+      - get
+      - list
+      - watch
+      - create
+      - update
+      - patch
+      - delete
+  - apiGroups:
+      - storage.k8s.io
+    resources:
+      - storageclasses
     verbs:
       - get
       - list

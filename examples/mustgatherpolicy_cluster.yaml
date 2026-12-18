@@ -1,7 +1,13 @@
-# Opt-in cluster allowlist. With this object present, a MustGather may upload
-# only to a host listed in allowedHosts. An omitted MustGather host uses
+# Opt-in cluster policy for must-gather runs.
+#
+# uploadTargets is an allowlist: with this object present, a MustGather may
+# upload only to a host listed in allowedHosts. An omitted MustGather host uses
 # sftp.access.redhat.com, so that name must be listed to keep the default.
 # Omitting spec.uploadTargets permits no upload destination.
+#
+# storage is a default: the operator provisions a PersistentVolumeClaim for
+# every MustGather that does not set its own spec.storage, and deletes it once
+# retentionPeriod has passed since the run finished.
 apiVersion: operator.openshift.io/v1alpha1
 kind: MustGatherPolicy
 metadata:
@@ -13,3 +19,10 @@ spec:
     sftp:
       allowedHosts:
         - sftp.access.redhat.com
+  storage:
+    type: PersistentVolume
+    persistentVolume:
+      storageClassName: thin-csi
+      size: 50Gi
+      # Seven days. Omit to keep the volumes until an administrator deletes them.
+      retentionPeriod: 168h

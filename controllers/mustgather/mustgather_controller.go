@@ -136,6 +136,15 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			// finalization logic fails, don't remove the finalizer so
 			// that we can retry during the next reconciliation.
 
+			// A managed volume outlives the MustGather by its retention
+			// period, so stamp the reclaim time before the CR disappears.
+			// Without this a run deleted before it completed would leave a
+			// volume no reclaim time ever applies to.
+			if err := r.stampReclaimAfter(ctx, instance); err != nil {
+				reqLogger.Error(err, "failed to stamp retention on managed persistent volume claim during deletion")
+				return reconcile.Result{}, err
+			}
+
 			// Clean up resources if RetainResourcesOnCompletion is false (default behavior)
 			if instance.Spec.RetainResourcesOnCompletion == nil || !*instance.Spec.RetainResourcesOnCompletion {
 				reqLogger.V(4).Info("running finalization logic for mustGatherFinalizer")
@@ -241,8 +250,27 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			return r.ManageError(ctx, instance, err)
 		}
 
+		// Job not found. Read the MustGatherPolicy once for this computation:
+		// it supplies both the managed storage default and the SFTP host
+		// allowlist, and the status update that ends this reconcile records
+		// the same object, including a clear when no policy applies.
+		policy, policyErr := r.getMustGatherPolicy(ctx)
+		if policyErr != nil {
+			reqLogger.Error(policyErr, "error getting MustGatherPolicy", "name", mustGatherPolicyName)
+			return reconcile.Result{Requeue: true}, policyErr
+		}
+		if instance.Status == nil {
+			instance.Status = &mustgatherv1.MustGatherStatus{}
+		}
+		instance.Status.InheritsPolicy = inheritedPolicyFrom(policy)
+
+		// Resolve the volume before building the template. The claim itself is
+		// only provisioned once every validation below has passed, so a run
+		// rejected at admission-time checks leaves no volume behind.
+		effectiveStorage, managedStorage := resolveStorage(instance, policy)
+
 		// Job not found — build the template and validate before creating
-		job, err := r.getJobFromInstance(ctx, reqLogger, instance)
+		job, err := r.getJobFromInstance(ctx, reqLogger, instance, effectiveStorage)
 		if err != nil {
 			if goerror.Is(err, errImageValidation) {
 				return r.setValidationFailureStatus(ctx, reqLogger, instance, ValidationImageStream, err)
@@ -270,29 +298,6 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		// look up user secret
 		if instance.Spec.UploadTarget != nil && instance.Spec.UploadTarget.SFTP != nil && instance.Spec.UploadTarget.SFTP.CaseManagementAccountSecretRef.Name != "" {
 			// Enforce MustGatherPolicy before reading the Secret or dialing SFTP.
-			// Read from the API server so a missing CRD returns NoMatch without
-			// starting an informer and waiting for its first list.
-			policy := &mustgatherv1alpha1.MustGatherPolicy{}
-			policyErr := r.mustGatherPolicyReader().Get(ctx, types.NamespacedName{Name: mustGatherPolicyName}, policy)
-			if policyErr != nil {
-				// NotFound (no object) or NoMatch (CRD/kind not served yet) leaves
-				// the allowlist opt-in. Other errors requeue.
-				if errors.IsNotFound(policyErr) || apimeta.IsNoMatchError(policyErr) {
-					policy = nil
-				} else {
-					reqLogger.Error(policyErr, "error getting MustGatherPolicy", "name", mustGatherPolicyName)
-					return reconcile.Result{Requeue: true}, policyErr
-				}
-			}
-			// Record the MustGatherPolicy this reconcile used for the SFTP Job
-			// computation. The status update below persists that same object,
-			// including a clear when no policy was used. Reconciles that find
-			// the Job already present do not reach here, so they keep the
-			// revision recorded for that Job.
-			if instance.Status == nil {
-				instance.Status = &mustgatherv1.MustGatherStatus{}
-			}
-			instance.Status.InheritsPolicy = inheritedPolicyFrom(policy)
 			effectiveHost := effectiveSFTPHost(instance.Spec.UploadTarget.SFTP)
 			if allowlistErr := validateSFTPHostAllowlist(policy, effectiveHost); allowlistErr != nil {
 				reqLogger.Error(allowlistErr, "SFTP host allowlist validation failed", "host", effectiveHost)
@@ -345,6 +350,19 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			}
 
 			reqLogger.Info("SFTP credentials validated successfully")
+		}
+
+		// Every validation has passed. Provision the policy-managed volume
+		// before the Job that mounts it.
+		if managedStorage {
+			if err := r.ensureManagedPVC(ctx, instance, policy); err != nil {
+				if goerror.Is(err, errUnmanagedPVC) {
+					reqLogger.Error(err, "managed storage provisioning rejected")
+					return r.setValidationFailureStatus(ctx, reqLogger, instance, ValidationManagedStorage, err)
+				}
+				reqLogger.Error(err, "failed to provision managed persistent volume claim")
+				return r.ManageError(ctx, instance, err)
+			}
 		}
 
 		// job is not there, create it.
@@ -405,6 +423,13 @@ func (r *MustGatherReconciler) handleJobCompletion(ctx context.Context, reqLogge
 	err := r.GetClient().Status().Update(ctx, instance)
 	if err != nil {
 		reqLogger.Error(err, "unable to update instance", "instance", instance.Name)
+		return r.ManageError(ctx, instance, err)
+	}
+
+	// Retention starts when the run finishes, not when it started, so the
+	// stamp is written here rather than at provisioning time.
+	if err := r.stampReclaimAfter(ctx, instance); err != nil {
+		reqLogger.Error(err, "failed to stamp retention on managed persistent volume claim")
 		return r.ManageError(ctx, instance, err)
 	}
 
@@ -637,7 +662,12 @@ func (r *MustGatherReconciler) addFinalizer(ctx context.Context, reqLogger logr.
 	return nil
 }
 
-func (r *MustGatherReconciler) getJobFromInstance(ctx context.Context, reqLogger logr.Logger, instance *mustgatherv1.MustGather) (*batchv1.Job, error) {
+// getJobFromInstance builds the Job for a MustGather. storage is the volume
+// the Job must collect into, which is either the one on the CR or the one a
+// MustGatherPolicy provides; it is applied to an in-memory copy so every
+// container in the template sees the same volume. The stored CR is never
+// modified, so spec immutability holds.
+func (r *MustGatherReconciler) getJobFromInstance(ctx context.Context, reqLogger logr.Logger, instance *mustgatherv1.MustGather, storage *mustgatherv1.Storage) (*batchv1.Job, error) {
 
 	image, err := r.getMustGatherImage(ctx, instance)
 	if err != nil {
@@ -654,7 +684,10 @@ func (r *MustGatherReconciler) getJobFromInstance(ctx context.Context, reqLogger
 
 	directoryName := mustgatherutil.GenerateMustGatherDirectoryName(ctx, r.GetClient(), time.Now())
 
-	return getJobTemplate(image, operatorImage, *instance, r.TrustedCAConfigMap, directoryName), nil
+	effective := instance.DeepCopy()
+	effective.Spec.Storage = storage
+
+	return getJobTemplate(image, operatorImage, *effective, r.TrustedCAConfigMap, directoryName), nil
 }
 
 func (r *MustGatherReconciler) getMustGatherImage(ctx context.Context, instance *mustgatherv1.MustGather) (string, error) {

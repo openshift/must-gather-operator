@@ -17,6 +17,7 @@ limitations under the License.
 package mustgather
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -24,7 +25,10 @@ import (
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
 	mustgatherv1alpha1 "github.com/openshift/must-gather-operator/api/v1alpha1" //nolint:depguard // MustGatherPolicy is served only as v1alpha1.
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 const (
@@ -49,6 +53,25 @@ const (
 // The reconciler reads that kind, which is not part of the v1 scheme.
 func addMustGatherPolicyToScheme(s *runtime.Scheme) error {
 	return mustgatherv1alpha1.AddToScheme(s)
+}
+
+// getMustGatherPolicy reads the MustGatherPolicy singleton from the API
+// server rather than the cache, so a CRD that is not served returns NoMatch
+// instead of starting an informer and waiting for its first list.
+//
+// A missing object and an unserved kind both return a nil policy: creating a
+// policy is opt-in, and until one exists MustGather behaviour is unchanged.
+// Any other error is returned so the caller can requeue.
+func (r *MustGatherReconciler) getMustGatherPolicy(ctx context.Context) (*mustgatherv1alpha1.MustGatherPolicy, error) {
+	policy := &mustgatherv1alpha1.MustGatherPolicy{}
+	err := r.mustGatherPolicyReader().Get(ctx, types.NamespacedName{Name: mustGatherPolicyName}, policy)
+	if err != nil {
+		if apierrors.IsNotFound(err) || apimeta.IsNoMatchError(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return policy, nil
 }
 
 // inheritedPolicyFrom copies the MustGatherPolicy identity observed for this
