@@ -1,0 +1,17 @@
+# Upload to a host other than the CRD default. MustGatherPolicy/cluster must
+# list this host in spec.uploadTargets.sftp.allowedHosts. The match is exact:
+# "sftp.example.com:2222" is not the same entry as "sftp.example.com".
+apiVersion: operator.openshift.io/v1
+kind: MustGather
+metadata:
+  name: example-mustgather-custom-sftp-host
+spec:
+  serviceAccountName: must-gather-admin
+  uploadTarget:
+    type: SFTP
+    sftp:
+      caseID: "02527285"
+      host: sftp.example.com
+      caseManagementAccountSecretRef:
+        name: case-management-creds
+      internalUser: false

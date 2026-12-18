@@ -1,0 +1,106 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.19.0
+  name: mustgatherpolicies.operator.openshift.io
+spec:
+  group: operator.openshift.io
+  names:
+    kind: MustGatherPolicy
+    listKind: MustGatherPolicyList
+    plural: mustgatherpolicies
+    singular: mustgatherpolicy
+  scope: Cluster
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          MustGatherPolicy sets cluster-wide configurations on MustGather runs.
+          It is a singleton and the object must be named "cluster".
+
+          A cluster has no MustGatherPolicy by default. Creating a new one is how an
+          administrator opts in to enforce configuration for all new MustGather runs.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the configurations that apply to MustGather
+              runs.
+            properties:
+              uploadTargets:
+                description: |-
+                  uploadTargets restricts where the data collected by a MustGather run may be
+                  uploaded to. A MustGather may only upload to a destination that this allowlist permits.
+                  When omitted, no upload destination is permitted and collected data
+                  cannot be uploaded off the cluster.
+                properties:
+                  allowedTypes:
+                    description: |-
+                      allowedTypes is the list of upload methods that MustGather runs are permitted
+                      to use. The only supported value is SFTP.
+                    items:
+                      description: UploadType defines the type of upload target.
+                      enum:
+                      - SFTP
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                  sftp:
+                    description: |-
+                      sftp contains SFTP related enforcement settings.
+                      It may only be set when SFTP appears in allowedTypes.
+                    properties:
+                      allowedHosts:
+                        description: |-
+                          allowedHosts is the list of SFTP server hosts that MustGather runs are
+                          permitted to upload to, for example "sftp.access.redhat.com". A value must
+                          match the host of the upload target exactly; wildcards are not supported.
+                          Each entry must be an IPv4 address, an IPv6 address, or a lowercase RFC 1123 hostname.
+                          To allow uploads to the Red Hat case management endpoint, include
+                          "sftp.access.redhat.com" to this list.
+                        items:
+                          maxLength: 253
+                          type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid IPv4 address, IPv6 address, or
+                              RFC 1123 hostname
+                            rule: isIP(self) || (!self.matches('^[0-9.]+$') && !format.dns1123Subdomain().validate(self).hasValue())
+                        maxItems: 32
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
+                    required:
+                    - allowedHosts
+                    type: object
+                type: object
+                x-kubernetes-validations:
+                - message: sftp may only be set when SFTP is listed in allowedTypes
+                  rule: '!has(self.sftp) || (has(self.allowedTypes) && ''SFTP'' in
+                    self.allowedTypes)'
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: MustGatherPolicy is a singleton; metadata.name must be 'cluster'
+          rule: self.metadata.name == 'cluster'
+    served: true
+    storage: true

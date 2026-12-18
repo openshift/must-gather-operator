@@ -493,8 +493,9 @@ func Test_getUploadContainer(t *testing.T) {
 						t.Fatalf("expected case ID envar %v but got %v", tt.caseId, env.Value)
 					}
 				case uploadEnvHost:
-					if env.Value != derefString(tt.host) {
-						t.Fatalf("expected host envar %v but got %v", derefString(tt.host), env.Value)
+					wantHost := effectiveSFTPHost(&mustgatherv1.SFTPSpec{Host: tt.host})
+					if env.Value != wantHost {
+						t.Fatalf("expected host envar %v but got %v", wantHost, env.Value)
 					}
 				case uploadEnvInternalUser:
 					if env.Value != strconv.FormatBool(ptr.Deref(tt.internalUser, false)) {

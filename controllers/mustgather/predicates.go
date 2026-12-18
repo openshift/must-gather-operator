@@ -33,6 +33,29 @@ func isStateUpdated() predicate.Predicate {
 	}
 }
 
+// isClusterMustGatherPolicy accepts only the cluster singleton. Updates enqueue
+// when generation changes, so a metadata-only write does not wake every MustGather.
+func isClusterMustGatherPolicy() predicate.Predicate {
+	namedCluster := func(obj interface{ GetName() string }) bool {
+		return obj != nil && obj.GetName() == mustGatherPolicyName
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return e.Object != nil && namedCluster(e.Object)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return e.Object != nil && namedCluster(e.Object)
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil || !namedCluster(e.ObjectNew) {
+				return false
+			}
+			return e.ObjectNew.GetGeneration() != e.ObjectOld.GetGeneration()
+		},
+	}
+}
+
 func isNameEquals(objectName string) predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
