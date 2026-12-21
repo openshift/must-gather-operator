@@ -1101,6 +1101,22 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 
 			ginkgo.By("Cleaning up PVC")
 			loader.DeleteFromFile(testassets.ReadFile, filepath.Join("testdata", "must-gather-pvc.yaml"), ns.Name)
+
+			// The PVC is kept alive by the kubernetes.io/pvc-protection finalizer for as long as
+			// the gather pod still references it, so the delete above only marks it Terminating.
+			// Without waiting here, the next spec's BeforeEach re-creates it, gets AlreadyExists
+			// (silently swallowed by the loader) and then observes a 404 once the old object is
+			// finally reaped. See https://github.com/openshift/must-gather-operator/pull/318#discussion_r2769836077
+			ginkgo.By("Waiting for PVC to be fully deleted")
+			Eventually(func() bool {
+				pvc := &corev1.PersistentVolumeClaim{}
+				err := nonAdminClient.Get(testCtx, client.ObjectKey{
+					Name:      mustGatherPVCName,
+					Namespace: ns.Name,
+				}, pvc)
+				return apierrors.IsNotFound(err)
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(BeTrue(),
+				"PVC should be fully deleted before next test runs")
 		})
 
 		ginkgo.It("should configure subPath correctly when specified", func() {
