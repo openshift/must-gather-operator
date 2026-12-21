@@ -1633,6 +1633,47 @@ func newTestReconciler(t *testing.T, objects []client.Object, interceptor interc
 	}
 }
 
+func TestSFTPCredentialValidation(t *testing.T) {
+	t.Setenv("OPERATOR_IMAGE", "img")
+	for _, tc := range []struct {
+		name  string
+		data  map[string][]byte
+		field string
+	}{
+		{"empty secret", nil, "username"},
+		{"missing username", map[string][]byte{"password": []byte("secret-value")}, "username"},
+		{"missing password", map[string][]byte{"username": []byte("secret-value")}, "password"},
+		{"empty password", map[string][]byte{"username": []byte("secret-value"), "password": {}}, "password"},
+		{"empty username", map[string][]byte{"username": {}, "password": []byte("secret-value")}, "username"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			objects := sftpAllowlistObjects("ns", "sftp.access.redhat.com", nil)
+			mg := objects[0].(*mustgatherv1alpha1.MustGather)
+			objects[1].(*corev1.Secret).Data = tc.data
+			r := newTestReconciler(t, objects, interceptClient{})
+			key := client.ObjectKeyFromObject(mg)
+			if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key}); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.GetClient().Get(ctx, key, mg); err != nil {
+				t.Fatal(err)
+			}
+			s := mg.Status
+			want := "missing required field '" + tc.field + "'"
+			if !s.Completed || s.Status != "Failed" || !strings.Contains(s.Reason, want) || strings.Contains(s.Reason, "secret-value") {
+				t.Fatalf("unexpected status %+v", s)
+			}
+			if len(s.Conditions) != 1 || s.Conditions[0].Reason != "ValidationFailed" || s.Conditions[0].Message != s.Reason {
+				t.Fatalf("unexpected conditions %+v", s.Conditions)
+			}
+			if err := r.GetClient().Get(ctx, key, &batchv1.Job{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected no Job, got %v", err)
+			}
+		})
+	}
+}
+
 func TestSFTPValidationFailures(t *testing.T) {
 	t.Setenv("OPERATOR_IMAGE", "img")
 	for _, field := range []string{"username", "password", "policy"} {

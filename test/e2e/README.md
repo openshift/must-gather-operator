@@ -12,22 +12,3 @@ ocm get /api/clusters_mgmt/v1/clusters/(cluster-id)/credentials | jq -r .kubecon
 5. Run test suite using 
  
 DISABLE_JUNIT_REPORT=true KUBECONFIG=/(path-to)/kubeconfig  ./(path-to)/bin/ginkgo  --tags=osde2e -v test/e2e
-
-## Isolated upload policy checks
-
-Use a disposable cluster with the 4.21 candidate and both CRDs installed, no
-MustGather requests and no existing MustGatherPolicy. The test temporarily sets a
-cluster-wide allowlist. Do not run it concurrently with other collection tests.
-With KUBECONFIG pointing to the isolated cluster, run from the repository root.
-
-```sh
-MGO_TEST_POLICY=1 go test -mod=vendor -tags osde2e -run '^TestUploadPolicy$' -count=1 -v ./test/e2e
-```
-
-The test checks 16 server-side admission cases, creates and updates the policy,
-and inspects denial, Secret validation, generation tracking, the upload host,
-proxy settings and gather-only Jobs. A zero-Pod quota blocks collection and
-transfer in the temporary namespace. The test uses dummy credentials and
-deletes its namespace and policy by UID. After an interrupted run, check for
-remaining test resources. Verify actual transfer separately on a controlled
-endpoint.
