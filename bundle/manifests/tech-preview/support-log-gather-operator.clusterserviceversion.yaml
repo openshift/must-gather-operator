@@ -167,6 +167,14 @@ spec:
           verbs:
           - update
         - apiGroups:
+          - operator.openshift.io
+          resources:
+          - mustgatherpolicies
+          verbs:
+          - get
+          - list
+          - watch
+        - apiGroups:
           - config.openshift.io
           resources:
           - clusterversions
@@ -240,4 +248,10 @@ spec:
       kind: MustGather
       name: mustgathers.operator.openshift.io
       description: Represents a must-gather diagnostic collection job
+      version: v1alpha1
+    - displayName: Must Gather Policy
+      group: operator.openshift.io
+      kind: MustGatherPolicy
+      name: mustgatherpolicies.operator.openshift.io
+      description: Singleton sets cluster-wide configuration on MustGather runs
       version: v1alpha1

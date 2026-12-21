@@ -1,0 +1,43 @@
+# Design: MustGatherPolicy
+
+**Module**: `api/v1alpha1/mustgatherpolicy_types.go`, allowlist enforcement in `controllers/mustgather/policy_allowlist.go` and `mustgather_controller.go`
+**Enhancement**: [must-gather-operator-policy](https://github.com/openshift/enhancements/pull/2094)
+
+## Preconditions
+
+- When installed, the `MustGatherPolicy` CRD serves only `operator.openshift.io/v1alpha1`, which is the storage version. Controller setup does not require the CRD. The watch is added only when discovery lists `mustgatherpolicies` in that group version.
+- Phase 1 is a cluster-scoped singleton: `metadata.name` must be `cluster` (CEL-enforced).
+- The kind has no status subresource. `MustGather.status.inheritsPolicy` records the MustGatherPolicy object observed when an SFTP upload is evaluated.
+- The operator ServiceAccount can `get`, `list`, and `watch` `mustgatherpolicies`.
+
+## Invariants
+
+- Creating a `MustGatherPolicy` is opt-in. The allowlist reads it with the uncached API reader. With no policy object, or when the CRD/kind is not yet served (`meta.IsNoMatchError` on Get), MustGather upload behavior is unchanged and `MustGather.status.inheritsPolicy` stays unset. Transient Get failures still requeue. A nil API reader uses the cached client.
+- `spec` contains only `uploadTargets`. Storage, resources, networkPolicy, and `allowUserOverrides` are not part of this version.
+- `spec` is required. An object without `spec` is rejected. When `spec.uploadTargets` is omitted or empty, the API contract permits no upload target.
+- When `spec.uploadTargets` is set, its shape is:
+  - `allowedTypes` lists permitted upload methods (`SFTP` today). An omitted or empty list permits no upload type.
+  - `sftp.allowedHosts` lists permitted SFTP hosts and may only be set when `SFTP` is in `allowedTypes` (CEL-enforced). When `SFTP` is allowed and `sftp` is omitted, no SFTP host is permitted. When `sftp` is set, `allowedHosts` is required and must list at least one host and at most 32. Each entry is at most 253 characters and must be an IPv4 address, an IPv6 address, or a lowercase RFC 1123 hostname (CEL on the list items: `isIP` or `format.dns1123Subdomain`). Admission rejects uppercase hostnames, wildcards, and `host:port` values.
+- The canonical default MustGather SFTP hostname remains the `+default` literal `sftp.access.redhat.com` on `SFTPSpec.Host` in v1alpha1. The marker must stay identical to `defaultSFTPHost`. The effective host is `uploadTarget.sftp.host` when set and non-blank; otherwise that default. Allowlist checks, pre-flight dial, and the Job upload `host` env all use `effectiveSFTPHost`.
+- Allowlist checks run before the Secret is read, before SFTP credential dial, and before Job create. On rejection, `setValidationFailureStatus` marks the request failed and completed. The effective host must match an `allowedHosts` entry exactly.
+- The reconcile that computes the SFTP Job records the MustGatherPolicy it read for that computation in `status.inheritsPolicy` on the status update that ends the reconcile. The copy is `apiVersion`, `kind`, `name`, `uid`, `resourceVersion`, and `observedGeneration`. The status update does not read the policy again. A missing policy object or an unserved CRD clears `inheritsPolicy` on that computation. A later reconcile that finds the Job already present does not change `inheritsPolicy`, including when the policy object has since drifted. The controller does not create a replacement Job for that drift.
+
+## Rationale
+
+- The enhancement ships the singleton on `v1alpha1` and reserves `v1` for multiple named policies plus `spec.inheritsPolicy` selection. Publishing the full policy on `v1` now would freeze a schema that phase expects to change.
+- Only `uploadTargets` is introduced. The other enhancement fields have no controller in this change; leaving them off the CRD avoids an unenforced storage, resource, and NetworkPolicy API.
+- `allowedTypes` plus the per-type sub-field (`sftp.allowedHosts`) keep method allowlisting separate from destination allowlisting, so a later S3 or HTTP target can add an enum value and a sibling struct.
+- `spec` is required (`+required`) and a pointer (`*MustGatherPolicySpec`, `json:"spec,omitempty"`). `MustGatherPolicySpec` has no required fields, so kube-api-linter rejects a non-pointer required spec. The pointer keeps an empty spec distinct from an omitted one, and the CRD rejects an object that omits spec. Other optional Go fields are also pointers (`*UploadTargetPolicy`, `*int64` on MustGather status). JSON omits an unset pointer. `inheritsPolicy` embeds `corev1.ObjectReference` and keeps `observedGeneration` beside it, because `ObjectReference` has no generation field. The upstream type is reused so a later policy kind is recorded with the same fields. `MustGatherPolicy` has no status, so the controller tracks both `resourceVersion` and `observedGeneration`. It records `apiVersion`, `kind`, `name`, `uid`, and `resourceVersion`. `namespace` and `fieldPath` stay empty. Every `ObjectReference` field is optional, so the controller chooses what to write.
+- Policy status is omitted. Nothing reconciles the policy object, so an empty status would not report rollout. `MustGather.status.observedGeneration` and `status.inheritsPolicy` are the observation points. `inheritsPolicy` is written from the object used for the allowlist. On each status update for a live request, the reconciler sets `status.observedGeneration` to the MustGather’s `metadata.generation`. The separate `status.inheritsPolicy.observedGeneration` records the generation of the applied policy.
+
+## Trade-offs
+
+- Omitting `sftp` after allowing `SFTP` permits no SFTP host. When `sftp` is set, `allowedHosts` must list at least one host. Administrators who want the managed endpoint must list `sftp.access.redhat.com` explicitly.
+- `allowedHosts` accepts an IP address or a lowercase RFC 1123 hostname. `SFTPSpec.Host` can still include a port or a bracketed IPv6 address, and those strings cannot be named in this allow list.
+- `allowedHosts` is capped at 32 entries of 253 characters so the per-item CEL rule stays inside the CRD admission cost budget. A longer list or a longer entry is rejected.
+- A policy object with `uploadTargets` omitted denies uploads. It is not a no-op. With no policy object, uploads stay unconstrained.
+- `inheritsPolicy` includes `namespace` and `fieldPath` because those fields belong to `corev1.ObjectReference`. They stay empty for this cluster-scoped policy.
+- The MustGatherPolicy watch is registered only when discovery lists the CRD during controller setup. A discovery error fails setup. A missing group version skips the watch, so startup does not wait on a list for a CRD that is not installed. A CRD installed after the process starts is not watched until restart. Job creation still reads the policy. If discovery lists the resource and the CRD is removed before the informer's first list finishes, controller startup still fails.
+- When that watch is registered, creating, deleting, or changing the generation of `MustGatherPolicy/cluster` enqueues every MustGather whose `status.completed` is not `true`. The allowlist active on the reconcile that creates the Job is honored once. A request whose Job already exists is also enqueued, but Reconcile returns on the Job-exists path without re-reading the policy, so that Job keeps the `inheritsPolicy` revision observed when it was created. The policy watch skips completed requests, including allowlist rejections. On 4.22, if another event reconciles a completed request with no Job, the controller can evaluate it again under the current policy. A MustGather list error is logged and that policy event is not retried.
+- Treating an unserved CRD as unconstrained prefers availability during upgrade over fail-closed allowlisting until the CRD appears.
+- If the status update after Job create fails, the retry finds the Job and does not backfill `inheritsPolicy`. Reading the policy on that retry could record a newer revision than the one that was applied.
