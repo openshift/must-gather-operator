@@ -106,7 +106,7 @@ func getJobTemplate(operatorImage string, mustGather v1alpha1.MustGather) *batch
 				getUploadContainer(
 					operatorImage,
 					s.CaseID,
-					s.Host,
+					effectiveSFTPHost(s),
 					s.InternalUser,
 					httpProxy,
 					httpsProxy,

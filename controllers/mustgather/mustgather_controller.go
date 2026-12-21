@@ -21,6 +21,8 @@ import (
 	goerror "errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 
 	"github.com/go-logr/logr"
 	mustgatherv1alpha1 "github.com/openshift/must-gather-operator/api/v1alpha1"
@@ -29,11 +31,15 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -67,6 +73,10 @@ const mustGatherFinalizer = "finalizer.mustgathers.operator.openshift.io"
 //+kubebuilder:rbac:groups=apps,resources=deployments;daemonsets;replicasets;statefulsets,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=apps,resources=deployments/finalizers,verbs=update
 //+kubebuilder:rbac:groups="",resources=pods;services;services/finalizers;endpoints;persistentvolumeclaims;events;configmaps;secrets,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies,verbs=create
+//+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies,resourceNames=block-mustgather-restricted-namespaces,verbs=get;list;watch;update;patch
+//+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicybindings,verbs=create
+//+kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicybindings,resourceNames=block-mustgather-restricted-namespaces,verbs=get;list;watch;update;patch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -126,6 +136,8 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		return reconcile.Result{}, nil
 	}
 
+	setObservedGeneration(instance)
+
 	// Add finalizer for this CR
 	if !contains(instance.GetFinalizers(), mustGatherFinalizer) {
 		if err := r.addFinalizer(ctx, reqLogger, instance); err != nil {
@@ -157,6 +169,33 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 
 		// look up user secret
 		if instance.Spec.UploadTarget != nil && instance.Spec.UploadTarget.SFTP != nil && instance.Spec.UploadTarget.SFTP.CaseManagementAccountSecretRef.Name != "" {
+			// Enforce MustGatherPolicy before reading the Secret or dialing SFTP.
+			// Read from the API server so a missing CRD returns NoMatch without
+			// starting an informer and waiting for its first list.
+			policy := &mustgatherv1alpha1.MustGatherPolicy{}
+			policyErr := r.mustGatherPolicyReader().Get(ctx, types.NamespacedName{Name: mustGatherPolicyName}, policy)
+			if policyErr != nil {
+				// NotFound (no object) or NoMatch (CRD/kind not served yet) leaves
+				// the allowlist opt-in. Other errors requeue.
+				if errors.IsNotFound(policyErr) || apimeta.IsNoMatchError(policyErr) {
+					policy = nil
+				} else {
+					reqLogger.Error(policyErr, "error getting MustGatherPolicy", "name", mustGatherPolicyName)
+					return reconcile.Result{Requeue: true}, policyErr
+				}
+			}
+			// Record the MustGatherPolicy this reconcile used for the SFTP Job
+			// computation. The status update below persists that same object,
+			// including a clear when no policy was used. Reconciles that find
+			// the Job already present do not reach here, so they keep the
+			// revision recorded for that Job.
+			instance.Status.InheritsPolicy = inheritedPolicyFrom(policy)
+			effectiveHost := effectiveSFTPHost(instance.Spec.UploadTarget.SFTP)
+			if allowlistErr := validateSFTPHostAllowlist(policy, effectiveHost); allowlistErr != nil {
+				reqLogger.Error(allowlistErr, "SFTP host allowlist validation failed", "host", effectiveHost)
+				return r.setValidationFailureStatus(ctx, reqLogger, instance, ValidationSFTPHostAllowlist, allowlistErr)
+			}
+
 			secretName := instance.Spec.UploadTarget.SFTP.CaseManagementAccountSecretRef.Name
 			userSecret := &corev1.Secret{}
 			err = r.GetClient().Get(ctx, types.NamespacedName{
@@ -193,6 +232,7 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		if job1.Status.Succeeded > 0 {
 			reqLogger.Info("mustgather Job pods succeeded")
 			// Update the MustGather CR status to indicate success
+			setObservedGeneration(instance)
 			instance.Status.Status = "Completed"
 			instance.Status.Completed = true
 			instance.Status.Reason = "MustGather Job pods succeeded"
@@ -221,6 +261,7 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			// Increment prometheus metrics for must gather errors
 			localmetrics.MetricMustGatherErrors.Inc()
 			// Update the MustGather CR status to indicate failure
+			setObservedGeneration(instance)
 			instance.Status.Status = "Failed"
 			instance.Status.Completed = true
 			instance.Status.Reason = "MustGather Job pods failed"
@@ -250,18 +291,159 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 
 }
 
+// setObservedGeneration records the generation of the MustGather being reconciled.
+func setObservedGeneration(instance *mustgatherv1alpha1.MustGather) {
+	instance.Status.ObservedGeneration = ToPtr(instance.GetGeneration())
+}
+
 func (r *MustGatherReconciler) updateStatus(ctx context.Context, instance *mustgatherv1alpha1.MustGather, job *batchv1.Job) (reconcile.Result, error) {
+	setObservedGeneration(instance)
 	instance.Status.Completed = !job.Status.CompletionTime.IsZero()
 
 	return r.ManageSuccess(ctx, instance)
 }
 
+// setValidationFailureStatus updates the MustGather status to indicate a validation failure.
+// It sets the status to Failed, marks it as completed, updates the reason with the validation type, and sets the timestamp.
+// validationType should describe what kind of validation failed (e.g., "SFTP", "Service Account", "Secret").
+// Callers must pass a user-safe validationErr: network-level details in SFTP connection
+// failures are a reachability oracle and must not be written to status or events.
+func (r *MustGatherReconciler) setValidationFailureStatus(
+	ctx context.Context,
+	reqLogger logr.Logger,
+	instance *mustgatherv1alpha1.MustGather,
+	validationType string,
+	validationErr error,
+) (reconcile.Result, error) {
+	errorMessage := fmt.Sprintf("%s validation failed: %v", validationType, validationErr)
+
+	setObservedGeneration(instance)
+	instance.Status.Status = "Failed"
+	instance.Status.Completed = true
+	instance.Status.Reason = errorMessage
+	instance.Status.LastUpdate = metav1.Now()
+
+	apimeta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
+		Type:               "ReconcileError",
+		Status:             metav1.ConditionTrue,
+		Reason:             "ValidationFailed",
+		Message:            errorMessage,
+		ObservedGeneration: instance.GetGeneration(),
+	})
+
+	// Record a warning event for the validation failure
+	r.GetRecorder().Event(instance, "Warning", "ProcessingError", errorMessage)
+
+	if statusErr := r.GetClient().Status().Update(ctx, instance); statusErr != nil {
+		reqLogger.Error(statusErr, "failed to update status after validation error")
+		return r.ManageError(ctx, instance, statusErr)
+	}
+	return reconcile.Result{}, nil
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *MustGatherReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&mustgatherv1alpha1.MustGather{}, builder.WithPredicates(resourceGenerationOrFinalizerChangedPredicate())).
-		Owns(&batchv1.Job{}, builder.WithPredicates(isStateUpdated())).
-		Complete(r)
+		Owns(&batchv1.Job{}, builder.WithPredicates(isStateUpdated()))
+
+	// Watch MustGatherPolicy only when its CRD is already served. An
+	// unconditional watch waits for that list during startup, and a missing
+	// CRD fails startup. A CRD installed after this process starts is not
+	// watched until the next restart; Job creation still reads the policy.
+	discoveryClient, err := r.GetDiscoveryClient()
+	if err != nil {
+		return fmt.Errorf("failed to create discovery client: %w", err)
+	}
+	served, err := mustGatherPolicyServed(discoveryClient)
+	if err != nil {
+		return fmt.Errorf("failed to check whether MustGatherPolicy is served: %w", err)
+	}
+	if served {
+		b = b.Watches(
+			&mustgatherv1alpha1.MustGatherPolicy{},
+			handler.EnqueueRequestsFromMapFunc(r.mapMustGatherPolicy),
+			builder.WithPredicates(isClusterMustGatherPolicy()),
+		)
+	} else {
+		logf.Log.Info("MustGatherPolicy is not served; not watching it")
+	}
+
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		return r.ensureAdmissionPolicy(ctx, mgr.GetClient(), mgr.GetAPIReader())
+	})); err != nil {
+		return fmt.Errorf("failed to add admission policy runnable: %w", err)
+	}
+
+	return b.Complete(r)
+}
+
+// groupVersionResourceLister is the discovery call used before watching MustGatherPolicy.
+type groupVersionResourceLister interface {
+	ServerResourcesForGroupVersion(groupVersion string) (*metav1.APIResourceList, error)
+}
+
+// mustGatherPolicyServed reports whether operator.openshift.io/v1alpha1 lists
+// mustgatherpolicies. A missing group version is not served.
+func mustGatherPolicyServed(lister groupVersionResourceLister) (bool, error) {
+	resources, err := lister.ServerResourcesForGroupVersion(mustgatherv1alpha1.GroupVersion.String())
+	if err != nil {
+		if errors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if resources == nil {
+		return false, nil
+	}
+	for i := range resources.APIResources {
+		if resources.APIResources[i].Name == mustGatherPolicyResource {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// mustGatherPolicyReader returns the uncached API reader. A nil reader, as in
+// unit tests, falls back to the cached client.
+func (r *MustGatherReconciler) mustGatherPolicyReader() client.Reader {
+	if reader := r.GetAPIReader(); reader != nil {
+		return reader
+	}
+	return r.GetClient()
+}
+
+// mapMustGatherPolicy enqueues MustGathers that have not completed. A completed
+// request keeps the allowlist decision made on the reconcile that created its
+// Job, and re-running it would either repeat a collection or retry a rejection
+// that is already recorded. Status is the only filter: an enqueued request whose
+// Job already exists takes the Job-exists path in Reconcile and does not
+// re-evaluate the allowlist. The default handler would reconcile a MustGather
+// named cluster.
+func (r *MustGatherReconciler) mapMustGatherPolicy(ctx context.Context, obj client.Object) []reconcile.Request {
+	if obj == nil || obj.GetName() != mustGatherPolicyName {
+		return nil
+	}
+	list := &mustgatherv1alpha1.MustGatherList{}
+	if err := r.GetClient().List(ctx, list); err != nil {
+		logf.Log.Error(err, "unable to list MustGathers for MustGatherPolicy event")
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.Status.Completed {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(item)})
+	}
+	slices.SortFunc(reqs, func(a, b reconcile.Request) int {
+		if c := strings.Compare(a.Namespace, b.Namespace); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	return reqs
 }
 
 // addFinalizer is a function that adds a finalizer for the MustGather CR
