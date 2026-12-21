@@ -5,7 +5,7 @@ go 1.26.7
 require (
 	github.com/go-logr/logr v1.4.4
 	github.com/onsi/ginkgo/v2 v2.36.0
-	github.com/onsi/gomega v1.45.0
+	github.com/onsi/gomega v1.46.0
 	github.com/openshift/api v0.0.0-20240522145529-93d6bda14341
 	github.com/openshift/must-gather-clean v0.0.6-0.20260728103310-9795dc38acc5
 	github.com/openshift/operator-custom-metrics v0.5.1
