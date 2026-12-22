@@ -62,6 +62,15 @@ rules:
       - mustgathers/status
     verbs:
       - "*"
+  # MustGatherPolicy singleton. The reconciler reads the cluster object to enforce uploadTargets.
+  - apiGroups:
+      - operator.openshift.io
+    resources:
+      - mustgatherpolicies
+    verbs:
+      - get
+      - list
+      - watch
   - apiGroups:
       - "batch"
     resources:
@@ -103,3 +112,40 @@ rules:
       - get
       - list
       - watch
+  # namespace restriction admission policy
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - validatingadmissionpolicies
+    verbs:
+      - create
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - validatingadmissionpolicies
+    resourceNames:
+      - block-mustgather-restricted-namespaces
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - patch
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - validatingadmissionpolicybindings
+    verbs:
+      - create
+  - apiGroups:
+      - admissionregistration.k8s.io
+    resources:
+      - validatingadmissionpolicybindings
+    resourceNames:
+      - block-mustgather-restricted-namespaces
+    verbs:
+      - get
+      - list
+      - watch
+      - update
+      - patch
