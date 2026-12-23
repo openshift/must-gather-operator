@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -2477,6 +2478,11 @@ func verifySFTPUpload(namespace, secretName, host, caseID string, internalUser b
 		sftpListCommand = "ls -la $SFTP_USERNAME"
 	}
 
+	sftpHost := host
+	if net.ParseIP(host) != nil && strings.Contains(host, ":") {
+		sftpHost = "[" + host + "]"
+	}
+
 	sftpCommand := fmt.Sprintf(`
 		mkdir -p /tmp/.ssh
 		touch /tmp/.ssh/known_hosts
@@ -2526,7 +2532,7 @@ func verifySFTPUpload(namespace, secretName, host, caseID string, internalUser b
 %s
 bye
 EOF
-	`, internalUser, host, sftpListCommand)
+	`, internalUser, sftpHost, sftpListCommand)
 
 	// Read proxy env vars from the operator deployment to pass to the verification pod
 	httpProxy, httpsProxy, noProxy, _ := getOperatorProxyEnvVars()
