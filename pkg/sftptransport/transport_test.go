@@ -22,6 +22,7 @@ import (
 
 func TestNormalizeTarget(t *testing.T) {
 	for input, want := range map[string]string{
+		"db":                "db:22",
 		"sftp.example.test": "sftp.example.test:22", "sftp.example.test:2222": "sftp.example.test:2222",
 		"192.0.2.10": "192.0.2.10:22", "2001:db8::2": "[2001:db8::2]:22",
 		"[2001:db8::2]": "[2001:db8::2]:22", "[2001:db8::2]:2222": "[2001:db8::2]:2222",
