@@ -10,17 +10,13 @@ import (
 )
 
 func TestUploadSFTPDestination(t *testing.T) {
-	script, err := filepath.Abs("../../build/bin/upload")
+	testDir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	binDir := t.TempDir()
-	const sshpass = "#!/bin/sh\nprintf '%s\\n' \"$@\" > sshpass-args\n"
-	if err := os.WriteFile(filepath.Join(binDir, "sshpass"), []byte(sshpass), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	path := binDir + string(os.PathListSeparator) + os.Getenv("PATH")
+	script := filepath.Join(testDir, "..", "..", "build", "bin", "upload")
+	path := filepath.Join(testDir, "testdata") + string(os.PathListSeparator) + os.Getenv("PATH")
 
 	hosts := []struct {
 		name string
