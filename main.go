@@ -191,6 +191,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	policyControllerStarted, err := mustgather.SetupMustGatherPolicyController(mgr)
+	if err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "MustGatherPolicy")
+		os.Exit(1)
+	}
+	if !policyControllerStarted {
+		setupLog.Info("MustGatherPolicy is not served; its controller is not started")
+	}
+
 	metricsServer := osdmetrics.NewBuilder(operatorNamespace, config.OperatorName).
 		WithPort(metricsPort).
 		WithPath(metricsPath).

@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -29,6 +30,64 @@ type MustGatherPolicySpec struct {
 	// cannot be uploaded off the cluster.
 	// +optional
 	UploadTargets *UploadTargetPolicy `json:"uploadTargets,omitempty"`
+
+	// storage is the cluster default storage used to persist the data collected
+	// by a MustGather run. When set, the operator provisions and manages a
+	// PersistentVolumeClaim for every MustGather that does not define its own
+	// spec.storage, so users no longer have to create a claim by hand.
+	// When omitted, a MustGather without spec.storage collects into an
+	// ephemeral volume and the collected data is not persisted on the cluster.
+	// +optional
+	Storage *PolicyStorage `json:"storage,omitempty"`
+}
+
+// PolicyStorage is the cluster default storage for MustGather runs.
+type PolicyStorage struct {
+	// type is the kind of storage to provision. The only supported value is
+	// PersistentVolume.
+	// +required
+	Type StorageType `json:"type,omitempty"`
+
+	// persistentVolume describes the PersistentVolumeClaims the operator
+	// provisions for MustGather runs and how long they are kept.
+	// +required
+	PersistentVolume ManagedPersistentVolumeConfig `json:"persistentVolume,omitzero"`
+}
+
+// ManagedPersistentVolumeConfig describes the PersistentVolumeClaims that the
+// operator provisions on behalf of MustGather runs.
+//
+// +kubebuilder:validation:XValidation:rule="quantity(self.size).compareTo(quantity(oldSelf.size)) >= 0",message="size cannot be decreased; volume shrinking is not supported"
+type ManagedPersistentVolumeConfig struct {
+	// storageClassName is the StorageClass the claims are provisioned from, for
+	// example "thin-csi". When omitted, the cluster default StorageClass is used.
+	// Increasing size only takes effect on existing volumes when this
+	// StorageClass sets allowVolumeExpansion to true.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:XValidation:rule="!format.dns1123Subdomain().validate(self).hasValue()",message="a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character."
+	StorageClassName *string `json:"storageClassName,omitempty"`
+
+	// size is the capacity requested for each claim, for example "50Gi".
+	// A MustGather run that collects more data than this fails; it is not
+	// given a larger volume while it runs.
+	// This value may be increased later to request expansion of the volumes
+	// the operator already manages, and it may never be decreased.
+	// +required
+	// +kubebuilder:validation:XValidation:rule="quantity(self).isGreaterThan(quantity('0'))",message="size must be greater than 0"
+	Size resource.Quantity `json:"size,omitzero"`
+
+	//nolint:kubeapilinter //reason: duration string matches MustGather.spec.mustGatherTimeout, which is already served as a duration
+	// retentionPeriod is how long a provisioned volume and the data on it are
+	// kept after the MustGather run that used it finishes, written as a duration
+	// such as "168h" for seven days. The operator deletes the volume once that
+	// time has passed, including when the MustGather itself was deleted earlier.
+	// When omitted, provisioned volumes are kept until an administrator deletes
+	// them.
+	// +optional
+	// +kubebuilder:validation:Format=duration
+	RetentionPeriod *metav1.Duration `json:"retentionPeriod,omitempty"`
 }
 
 // UploadTargetPolicy is the allow list of upload destinations that MustGather
@@ -68,9 +127,38 @@ type SFTPUploadTargetPolicy struct {
 	AllowedHosts []string `json:"allowedHosts,omitempty"`
 }
 
+// MustGatherPolicyStatus reports what the operator has applied for this policy.
+type MustGatherPolicyStatus struct {
+	// conditions report the latest observations of the policy rollout.
+	// Known condition types are:
+	//   "Available"         the policy is valid and in effect for new MustGather runs.
+	//   "Progressing"       the volumes the operator manages are being updated to match the policy.
+	//   "Degraded"          one or more managed volumes could not be updated; the message names them.
+	//   "RequiresResizing"  a requested size increase has not reached every managed volume yet.
+	//   "ResizingCompleted" the requested size increase has been applied to every managed volume.
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// observedGeneration is the metadata.generation of this policy that the
+	// operator has most recently applied.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	ObservedGeneration *int64 `json:"observedGeneration,omitempty"`
+
+	// observedStorageSizeOnSync is the volume capacity the operator most
+	// recently applied to the claims it manages. While a requested size
+	// increase is still being applied, or has failed, it is smaller than
+	// spec.storage.persistentVolume.size.
+	// +optional
+	ObservedStorageSizeOnSync *resource.Quantity `json:"observedStorageSizeOnSync,omitempty"`
+}
+
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Cluster
 // +kubebuilder:storageversion
+// +kubebuilder:subresource:status
 // +kubebuilder:validation:XValidation:rule="self.metadata.name == 'cluster'",message="MustGatherPolicy is a singleton; metadata.name must be 'cluster'"
 
 // MustGatherPolicy sets cluster-wide configurations on MustGather runs.
@@ -87,6 +175,10 @@ type MustGatherPolicy struct {
 	// spec defines the configurations that apply to MustGather runs.
 	// +required
 	Spec *MustGatherPolicySpec `json:"spec,omitempty"`
+
+	// status is the observed state of the policy.
+	// +optional
+	Status *MustGatherPolicyStatus `json:"status,omitempty"`
 }
 
 // +kubebuilder:object:root=true

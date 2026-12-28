@@ -1958,7 +1958,7 @@ func TestMustGatherControllerWithUploadTarget(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reconcile: (%v)", err)
 			}
-			job, err := r.getJobFromInstance(context.TODO(), logf.Log, tt.mustGather)
+			job, err := r.getJobFromInstance(context.TODO(), logf.Log, tt.mustGather, tt.mustGather.Spec.Storage)
 			if err != nil {
 				t.Fatalf("getJobFromInstance : (%v)", err)
 			}

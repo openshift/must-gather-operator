@@ -242,7 +242,7 @@ func Test_getJobFromInstance_ImageStreamValidationErrors(t *testing.T) {
 		t.Setenv("OPERATOR_IMAGE", "quay.io/operator:latest")
 
 		r := newImageTestReconciler(t, []client.Object{instance}, interceptClient{})
-		_, err := r.getJobFromInstance(context.TODO(), logf.Log, instance)
+		_, err := r.getJobFromInstance(context.TODO(), logf.Log, instance, instance.Spec.Storage)
 		if err == nil {
 			t.Fatal("expected error but got none")
 		}
@@ -260,7 +260,7 @@ func Test_getJobFromInstance_ImageStreamValidationErrors(t *testing.T) {
 		r := newImageTestReconciler(t, []client.Object{instance}, interceptClient{
 			status: &failingStatusWriter{},
 		})
-		_, err := r.getJobFromInstance(context.TODO(), logf.Log, instance)
+		_, err := r.getJobFromInstance(context.TODO(), logf.Log, instance, instance.Spec.Storage)
 		if err == nil {
 			t.Fatal("expected error but got none")
 		}
