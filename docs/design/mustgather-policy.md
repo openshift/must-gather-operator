@@ -1,6 +1,6 @@
 # Design: MustGatherPolicy
 
-**Module**: `api/v1alpha1/mustgatherpolicy_types.go`, allowlist enforcement in `controllers/mustgather/policy_allowlist.go` and `mustgather_controller.go`
+**Module**: `api/v1alpha1/mustgatherpolicy_types.go`, allowlist enforcement in `controllers/mustgather/policy_allowlist.go` and `mustgather_controller.go`, custom rules in `controllers/mustgather/custom_networkpolicy.go`
 **Enhancement**: [must-gather-operator-policy](https://github.com/openshift/enhancements/pull/2094)
 
 ## Preconditions
@@ -13,7 +13,7 @@
 ## Invariants
 
 - Creating a `MustGatherPolicy` is opt-in. The allowlist reads it with the uncached API reader. With no policy object, or when the CRD/kind is not yet served (`meta.IsNoMatchError` on Get), MustGather upload behavior is unchanged and `MustGather.status.inheritsPolicy` stays unset. Transient Get failures still requeue. A nil API reader uses the cached client.
-- `spec` contains only `uploadTargets`. Storage, resources, networkPolicy, and `allowUserOverrides` are not part of this version.
+- `spec` supports `uploadTargets` and `networkPolicy`. Storage, resources, and `allowUserOverrides` are not part of this version.
 - `spec` is required. An object without `spec` is rejected. When `spec.uploadTargets` is omitted or empty, the API contract permits no upload target.
 - When `spec.uploadTargets` is set, its shape is:
   - `allowedTypes` lists permitted upload methods (`SFTP` today). An omitted or empty list permits no upload type.
@@ -25,7 +25,7 @@
 ## Rationale
 
 - The enhancement ships the singleton on `v1alpha1` and reserves `v1` for multiple named policies plus `spec.inheritsPolicy` selection. Publishing the full policy on `v1` now would freeze a schema that phase expects to change.
-- Only `uploadTargets` is introduced. The other enhancement fields have no controller in this change; leaving them off the CRD avoids an unenforced storage, resource, and NetworkPolicy API.
+- The controller evaluates upload and network configuration independently. A network-only policy still denies SFTP uploads because it omits `uploadTargets`.
 - `allowedTypes` plus the per-type sub-field (`sftp.allowedHosts`) keep method allowlisting separate from destination allowlisting, so a later S3 or HTTP target can add an enum value and a sibling struct.
 - `spec` is required (`+required`) and a pointer (`*MustGatherPolicySpec`, `json:"spec,omitempty"`). `MustGatherPolicySpec` has no required fields, so kube-api-linter rejects a non-pointer required spec. The pointer keeps an empty spec distinct from an omitted one, and the CRD rejects an object that omits spec. Other optional Go fields are also pointers (`*UploadTargetPolicy`, `*int64` on MustGather status). JSON omits an unset pointer. `inheritsPolicy` embeds `corev1.ObjectReference` and keeps `observedGeneration` beside it, because `ObjectReference` has no generation field. The upstream type is reused so a later policy kind is recorded with the same fields. `MustGatherPolicy` has no status, so the controller tracks both `resourceVersion` and `observedGeneration`. It records `apiVersion`, `kind`, `name`, `uid`, and `resourceVersion`. `namespace` and `fieldPath` stay empty. Every `ObjectReference` field is optional, so the controller chooses what to write.
 - Policy status is omitted. Nothing reconciles the policy object, so an empty status would not report rollout. `MustGather.status.observedGeneration` and `status.inheritsPolicy` are the observation points, and they are defined on both MustGather versions. `inheritsPolicy` is written from the object used for the allowlist. `status.observedGeneration` is written by the reconciler on every status update for a live CR.
@@ -42,3 +42,15 @@
 - When that watch is registered, creating, deleting, or changing the generation of `MustGatherPolicy/cluster` enqueues every MustGather whose `status.completed` is not `true`. The allowlist active on the reconcile that creates the Job is honored once. A request whose Job already exists is also enqueued, but Reconcile returns on the Job-exists path without re-reading the policy, so that Job keeps the `inheritsPolicy` revision observed when it was created. A completed request, including an allowlist rejection, is not enqueued and is not retried. A MustGather list error is logged and that policy event is not retried.
 - Treating an unserved CRD as unconstrained prefers availability during upgrade over fail-closed allowlisting until the CRD appears.
 - If the status update after Job create fails, the retry finds the Job and does not backfill `inheritsPolicy`. Reading the policy on that retry could record a newer revision than the one that was applied.
+
+## Custom network rules
+
+`spec.networkPolicy.spec` requires at least one ingress or egress rule. If supplied, `policyTypes` must include every configured direction. Otherwise the controller infers directions from the rules. The schema omits the top-level pod selector. Peer selectors, ports and IP blocks use Kubernetes NetworkPolicy rule types. Kubernetes validates the resulting NetworkPolicy when the operator creates it, including port ranges and protocols.
+
+Before starting a Job, the operator creates or reuses `must-gather-custom` in the request namespace. The selector matches `must-gather.openshift.io/network-policy=default`. An allowance applies to all matching pods there, including any already running. Other policies continue to contribute their own allowances. The independent policy read may see a newer revision than SFTP validation. Only the SFTP snapshot is recorded in `status.inheritsPolicy`.
+
+### Draft lifecycle
+
+The shared policy has the operator management label and no owner reference. A matching policy can be reused across requests. A conflicting object is left untouched and blocks new Jobs when custom rules are configured. A managed policy left behind after rules are removed also blocks new Jobs to avoid silently reusing stale allowances. Inspect the conflicting object and active gathers before manually retiring a stale policy.
+
+This draft does not edit or delete the shared policy, reconcile changes into an existing Job, or repair drift during a run. A later Job can recreate a missing policy. Existing allowances can persist after the cluster profile is removed. Ownership, cleanup after the last gather, and live updates remain open for team review.

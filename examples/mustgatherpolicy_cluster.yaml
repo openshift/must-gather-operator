@@ -13,3 +13,12 @@ spec:
     sftp:
       allowedHosts:
         - sftp.access.redhat.com
+  # Optional. Uncomment to allow gather pods to reach TCP/22 on any destination.
+  # The operator supplies the gather-pod selector.
+  # networkPolicy:
+  #   spec:
+  #     policyTypes: [Egress]
+  #     egress:
+  #       - ports:
+  #           - protocol: TCP
+  #             port: 22
