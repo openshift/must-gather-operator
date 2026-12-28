@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -29,6 +30,40 @@ type MustGatherPolicySpec struct {
 	// cannot be uploaded off the cluster.
 	// +optional
 	UploadTargets *UploadTargetPolicy `json:"uploadTargets,omitempty"`
+
+	// networkPolicy adds traffic allowances for gather pods in each namespace
+	// where a Job starts. Existing baseline and upload allowances still apply.
+	// +optional
+	NetworkPolicy *NetworkPolicyProfile `json:"networkPolicy,omitempty"`
+}
+
+// NetworkPolicyProfile configures the shared must-gather-custom NetworkPolicy.
+type NetworkPolicyProfile struct {
+	// spec defines traffic rules. The operator selects the gather pods.
+	// +required
+	Spec *NetworkPolicyRules `json:"spec,omitempty"`
+}
+
+// NetworkPolicyRules exposes traffic rules without the top-level pod selector.
+// +kubebuilder:validation:XValidation:rule="has(self.ingress) && size(self.ingress) > 0 || has(self.egress) && size(self.egress) > 0",message="provide at least one ingress or egress rule"
+// +kubebuilder:validation:XValidation:rule="!has(self.policyTypes) || !has(self.ingress) || size(self.ingress) == 0 || 'Ingress' in self.policyTypes",message="ingress rules require Ingress in policyTypes when specified"
+// +kubebuilder:validation:XValidation:rule="!has(self.policyTypes) || !has(self.egress) || size(self.egress) == 0 || 'Egress' in self.policyTypes",message="egress rules require Egress in policyTypes when specified"
+type NetworkPolicyRules struct {
+	// policyTypes lists the traffic directions. If omitted, directions are inferred from the rules.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:items:Enum=Ingress;Egress
+	PolicyTypes []networkingv1.PolicyType `json:"policyTypes,omitempty"`
+
+	// ingress lists additional inbound allowances for gather pods.
+	// +optional
+	// +listType=atomic
+	Ingress []networkingv1.NetworkPolicyIngressRule `json:"ingress,omitempty"`
+
+	// egress lists additional outbound allowances for gather pods.
+	// +optional
+	// +listType=atomic
+	Egress []networkingv1.NetworkPolicyEgressRule `json:"egress,omitempty"`
 }
 
 // UploadTargetPolicy is the allow list of upload destinations that MustGather

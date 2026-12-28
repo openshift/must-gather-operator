@@ -347,6 +347,11 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			reqLogger.Info("SFTP credentials validated successfully")
 		}
 
+		// Check shared rules only when starting a Job, including gather-only requests.
+		if err := r.reconcileCustomNetworkPolicy(ctx, instance.Namespace); err != nil {
+			return r.ManageError(ctx, instance, err)
+		}
+
 		// job is not there, create it.
 		err = r.CreateResourceIfNotExists(ctx, instance, instance.Namespace, job)
 		if err != nil {
