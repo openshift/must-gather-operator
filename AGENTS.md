@@ -95,7 +95,7 @@ shellcheck path/to/script.sh
 bash -n path/to/script.sh
 ```
 
-**Framework**: controller-runtime v0.25.3 | **Go**: 1.27.0 | **FIPS**: enabled (BoringCrypto)
+**Framework**: controller-runtime v0.25.1-0.20261228095620-b9db1f1c40dc (unreleased main commit) | **Go**: 1.27.0 | **FIPS**: enabled (BoringCrypto)
 
 ## Knowledge Graph
 

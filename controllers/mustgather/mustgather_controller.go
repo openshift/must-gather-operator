@@ -264,7 +264,7 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			}
 
 			reqLogger.Error(err, "failed to get service account (transient error, will retry)", "name", saName, "namespace", instance.Namespace)
-			return reconcile.Result{Requeue: true}, err
+			return reconcile.Result{}, err
 		}
 
 		// look up user secret
@@ -281,7 +281,7 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 					policy = nil
 				} else {
 					reqLogger.Error(policyErr, "error getting MustGatherPolicy", "name", mustGatherPolicyName)
-					return reconcile.Result{Requeue: true}, policyErr
+					return reconcile.Result{}, policyErr
 				}
 			}
 			// Record the MustGatherPolicy this reconcile used for the SFTP Job
@@ -311,7 +311,7 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 					return r.ManageError(ctx, instance, fmt.Errorf("secret %s not found in namespace %s: Please create the secret referenced by caseManagementAccountSecretRef", secretName, instance.Namespace))
 				}
 				reqLogger.Error(err, "error getting secret", "secret", secretName)
-				return reconcile.Result{Requeue: true}, err
+				return reconcile.Result{}, err
 			}
 
 			// Validate and extract required credentials

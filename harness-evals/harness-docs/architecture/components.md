@@ -36,7 +36,7 @@ must-gather-operator/
 
 | Dependency | Version | Purpose |
 |---|---|---|
-| controller-runtime | v0.25.3 | Controller manager, reconciler, client, predicates |
+| controller-runtime | v0.25.1-0.20261228095620-b9db1f1c40dc (unreleased main commit) | Controller manager, reconciler, client, predicates |
 | operator-sdk | 1.21.0 | Project scaffolding (version marker only) |
 | operator-utils (redhat-cop) | v1.3.8 | `ReconcilerBase`: `ManageError`, `ManageSuccess`, `CreateResourceIfNotExists`, `DeleteResourcesIfExist` |
 | operator-custom-metrics | v0.5.1 | OSD metrics server on port 8080 |
