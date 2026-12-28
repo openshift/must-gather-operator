@@ -15,6 +15,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -490,7 +491,7 @@ func TestNetworkPolicyIdentity(t *testing.T) {
 	seen := map[string]string{}
 	for _, name := range []string{"short", "with.dots", strings.Repeat("a", 53), strings.Repeat("a", 63), strings.Repeat("a", 64), strings.Repeat("a", 252) + "b", strings.Repeat("a", 252) + "c"} {
 		got := networkPolicyIdentity(name)
-		if len(validation.IsValidLabelValue(got)) != 0 || got != networkPolicyIdentity(name) {
+		if len(content.IsLabelValue(got)) != 0 || got != networkPolicyIdentity(name) {
 			t.Fatalf("invalid or unstable identity %q", got)
 		}
 		if len(name) <= 63 && got != name {

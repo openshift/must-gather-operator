@@ -17,11 +17,11 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -33,7 +33,7 @@ var errSFTPPolicyInput = goerror.New("invalid SFTP destination host or port")
 // or a stable hash otherwise. Hashed values contain an underscore so they
 // can never collide with valid literal CR names.
 func networkPolicyIdentity(name string) string {
-	if name != "" && len(validation.IsValidLabelValue(name)) == 0 {
+	if name != "" && len(content.IsLabelValue(name)) == 0 {
 		return name
 	}
 	sum := sha256.Sum256([]byte(name))

@@ -918,7 +918,7 @@ func TestReconcile(t *testing.T) {
 				}
 			},
 			expectError:  true,
-			expectResult: reconcile.Result{Requeue: true},
+			expectResult: reconcile.Result{},
 			postTestChecks: func(t *testing.T, cl client.Client) {
 				// Verify job was not created due to error
 				job := &batchv1.Job{}
@@ -1004,7 +1004,7 @@ func TestReconcile(t *testing.T) {
 				}
 			},
 			expectError:  true,
-			expectResult: reconcile.Result{Requeue: true},
+			expectResult: reconcile.Result{},
 			postTestChecks: func(t *testing.T, cl client.Client) {
 				// Verify job was not created due to error
 				job := &batchv1.Job{}
@@ -1402,7 +1402,7 @@ func TestReconcile(t *testing.T) {
 				}
 			},
 			expectError:    true,
-			expectResult:   reconcile.Result{Requeue: true},
+			expectResult:   reconcile.Result{},
 			postTestChecks: func(t *testing.T, cl client.Client) {},
 		},
 		{

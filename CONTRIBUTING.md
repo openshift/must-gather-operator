@@ -12,7 +12,7 @@ Please read and follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ### Prerequisites
 
-- Go **1.26.7** (see `go.mod`)
+- Go **1.27.0** (see `go.mod`)
 - Git
 - [`oc`](https://docs.openshift.com/container-platform/latest/cli_reference/openshift_cli/getting-started-cli.html) (for cluster and local-operator work)
 - [operator-sdk](https://github.com/operator-framework/operator-sdk) (for running the operator locally)
