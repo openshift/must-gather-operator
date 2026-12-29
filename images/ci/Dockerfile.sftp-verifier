@@ -1,0 +1,18 @@
+# The verifier and retaining SFTP fixture are test images only.
+FROM registry.ci.openshift.org/ocp/builder:rhel-9-golang-1.26-openshift-5.0 AS builder
+WORKDIR /go/src/github.com/openshift/must-gather-operator
+COPY go.mod go.sum ./
+COPY vendor/ vendor/
+COPY test/e2e/fixtures/sftp/ test/e2e/fixtures/sftp/
+RUN CGO_ENABLED=0 go build -mod=vendor -o /tmp/sftp-fixture ./test/e2e/fixtures/sftp
+
+FROM registry.access.redhat.com/ubi9/ubi:9.7
+RUN dnf install -y --allowerasing curl libcurl python3 tar gzip ca-certificates && \
+    dnf clean all && \
+    curl --version | grep -E '^Protocols:.*\bsftp\b' && \
+    curl --version | grep -E '^Features:.*\bHTTPS-proxy\b'
+
+COPY --chmod=0755 test/e2e/verifier/sftp-verify.py /usr/local/bin/sftp-verify
+COPY --from=builder /tmp/sftp-fixture /usr/local/bin/sftp-fixture
+USER 65534:65534
+ENTRYPOINT ["/usr/local/bin/sftp-verify"]
