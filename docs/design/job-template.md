@@ -8,13 +8,15 @@
 
 - Gather image is `DEFAULT_MUST_GATHER_IMAGE` or an ImageStreamTag resolved from `spec.imageStreamRef`.
 - Upload/obfuscate container image is `OPERATOR_IMAGE` whenever that container is added.
-- Shared volumes exist before either container runs: `must-gather-output` (emptyDir or PVC) at `/must-gather`, and `must-gather-upload` (emptyDir) when upload or obfuscation is in play.
+- The Job provides a gather input at `/must-gather` (emptyDir or PVC) and an upload workspace at `/must-gather-upload` (emptyDir or the same output PVC).
 - The Pod ServiceAccount is the CR's `serviceAccountName` (cluster read for gather). SFTP credentials enter only as env `SecretKeyRef`.
 
 ## Invariants
 
 - The gather container is present unless `obfuscate.source` names a PVC (`hasObfuscateSource`). That path obfuscates and/or uploads an existing tree; it does not run must-gather.
 - The upload container is added only when SFTP upload is configured (`hasSFTPUpload`) or obfuscation is enabled (`isObfuscateEnabled`).
+- For a fresh gather with PVC storage and obfuscation enabled, both containers mount `<subPath>/<directoryName>/raw` at `/must-gather` and the parent run directory at `/must-gather-upload`. The gather wrapper hands ownership of the parent directory to UID 65534 so upload can write `cleaned/` and `reports/` beside `raw/`. Only `cleaned/` is eligible for upload.
+- With obfuscation disabled, a fresh PVC gather uses the run directory directly. An existing `obfuscate.source` PVC always mounts read-only at the requested source path. Both modes use an emptyDir for the upload workspace when needed.
 - When SFTP upload is configured, the upload container `host` env is the effective SFTP host (`effectiveSFTPHost`): `uploadTarget.sftp.host` when set and non-blank, otherwise `sftp.access.redhat.com`. This matches allowlist checks and pre-flight dial.
 - Default gather commands use Bash `pipefail` and `PIPESTATUS[0]` so `tee` cannot hide a gather or timeout failure. Custom commands run through a Bash wrapper that preserves their arguments and exit code. The wrapper clears stale markers at the start of every Job attempt, writes `/must-gather/.gather-success` only for exit code 0, and preserves the gather exit code even when it runs the obfuscation ownership handoff (`chown`). Exit 124/137 remains non-zero.
 - Gather hand-off to upload uses two independent signals under `ShareProcessNamespace: true`:
@@ -28,13 +30,14 @@
 - Jobs prefer infra nodes (`node-role.kubernetes.io/infra`) with a matching NoSchedule toleration so collection does not land on application nodes by default.
 - There are no resource requests or limits on the Job. Must-gather memory use scales with cluster size.
 - Every new Pod template, including custom-image and source-obfuscation modes, carries `must-gather.openshift.io/network-policy: default`, `must-gather.openshift.io/job`, `app.kubernetes.io/name: must-gather` and `app.kubernetes.io/managed-by: must-gather-operator`. All containers share this Pod-level network boundary.
-- The request selector uses the CR name when label-valid, or a deterministic SHA-256-derived value for long names. Hashed values contain an underscore, separating them from valid literal CR names. It is independent of the generated output directory; storage still uses the existing shared static SubPath.
+- The request selector uses the CR name when label-valid, or a deterministic SHA-256-derived value for long names. Hashed values contain an underscore, separating them from valid literal CR names. It is independent of the generated output directory.
 
 ## Rationale
 
 - Two containers in one Job (instead of an init container or two Jobs) keep a single lifecycle object while using different images: user-selectable must-gather vs operator image for upload.
 - Upload starts with gather and polls, rather than using an init container, so both can mount the shared volume for the whole Pod lifetime.
 - Skipping gather when `obfuscate.source` is set reuses a previously collected tree (or an operator-supplied PVC) without a second cluster-wide collection.
+- Keeping the obfuscator's input under `raw/` prevents it from traversing cleaned files, logs or sensitive replacement mappings from the current attempt or a previous retry. Reusing one PVC volume for both mounts avoids a second CSI attachment.
 - Infra affinity is a preference (weight 1), not a hard requirement, so single-node and non-infra clusters still schedule.
 - Shell-level timeout was chosen over `ActiveDeadlineSeconds` so the gather exit code and the completion marker can reach the upload gate. Timeout exits 124/137 fail the gather and skip upload.
 - The completion marker alone is not sufficient: a hard-killed gather container (OOMKilled, SIGKILL) never runs its EXIT trap, so the marker is never written and a marker-only wait would block forever. The PID + `/proc` check provides a second signal using the existing shared process namespace without needing Kubernetes API calls or additional RBAC.

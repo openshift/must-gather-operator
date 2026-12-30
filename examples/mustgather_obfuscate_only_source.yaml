@@ -1,6 +1,10 @@
 # Mode: Obfuscate + Upload (existing bundle on PVC, no gather)
 # The source PVC is mounted read-only. Obfuscated output goes to a temporary
 # volume and is uploaded via SFTP. Requires uploadTarget.
+# For a previous obfuscated gather, set subPath to the run's raw/ directory.
+# The parent directory also contains private reports. Point source at the raw,
+# unpacked diagnostics directory, not an older cleaned run or compressed bundle.
+# For older runs without raw/, isolate the original diagnostics first.
 apiVersion: operator.openshift.io/v1
 kind: MustGather
 metadata:

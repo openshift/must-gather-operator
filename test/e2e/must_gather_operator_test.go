@@ -2170,7 +2170,7 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 				return apierrors.IsNotFound(adminClient.Get(testCtx,
 					client.ObjectKey{Name: sftpName, Namespace: ns.Name},
 					&networkingv1.NetworkPolicy{}))
-			}).WithTimeout(2 * time.Minute).WithPolling(5 * time.Second).Should(BeTrue(),
+			}).WithTimeout(2*time.Minute).WithPolling(5*time.Second).Should(BeTrue(),
 				"owned SFTP NetworkPolicy must be removed with the MustGather")
 			mustGatherCR = nil
 		})
@@ -4723,9 +4723,13 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 
 			mgName := fmt.Sprintf("obf-gather-pvc-%d", time.Now().UnixNano()%100000)
 			timeout := 10 * time.Minute
-			ginkgo.By("Creating MustGather CR with obfuscate enabled and PVC storage")
+			ginkgo.By("Gathering a synthetic file with known IP and MAC addresses")
 			mustGatherCR := createMustGatherCR(mgName, ns.Name, serviceAccount, true, &MustGatherCROptions{
 				Timeout: &timeout,
+				GatherSpec: &mustgatherv1.GatherSpec{
+					Command: []string{"/bin/bash", "-c"},
+					Args:    []string{`echo 'IP 192.0.2.47 MAC 02:00:00:00:01:23' > /must-gather/node-192.0.2.47_02:00:00:00:01:23.txt`},
+				},
 				PersistentVolume: &PersistentVolumeOptions{
 					PVCName: pvcName,
 					SubPath: "collections",
@@ -4773,18 +4777,36 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 			Expect(hasUpload).To(BeTrue(), "Job should have an upload container when obfuscation is enabled")
 
 			ginkgo.By("Waiting for MustGather to complete")
+			fetchedMG := &mustgatherv1.MustGather{}
 			Eventually(func() bool {
-				mg := &mustgatherv1.MustGather{}
 				if err := nonAdminClient.Get(testCtx, client.ObjectKey{
 					Name: mgName, Namespace: ns.Name,
-				}, mg); err != nil {
+				}, fetchedMG); err != nil {
 					return false
 				}
-				return mg.Status != nil && ptr.Deref(mg.Status.Completed, false)
+				return fetchedMG.Status != nil && ptr.Deref(fetchedMG.Status.Completed, false)
 			}).WithTimeout(15*time.Minute).WithPolling(10*time.Second).Should(BeTrue(),
 				"MustGather should complete (gather + obfuscate)")
+			Expect(ptr.Deref(fetchedMG.Status.Status, "")).To(Equal("Completed"),
+				"Gather and obfuscation failed: %s", ptr.Deref(fetchedMG.Status.Reason, "no reason reported"))
 
-			ginkgo.By("Creating reader pod to verify obfuscated output on PVC")
+			ginkgo.By("Verifying that the PVC keeps obfuscation reports separate from cleaned data")
+			const verifyOutput = `cd /pvc/collections/*
+echo "Checking raw input and local reports"
+test -s raw/node-192.0.2.47_02:00:00:00:01:23.txt
+test -s reports/report.yaml
+test -s reports/obfuscation.log
+
+echo "Checking obfuscated filename and contents"
+grep -Eq '^IP x-ipv4-[0-9]+-x MAC x-mac-[0-9]+-x$' cleaned/node-x-ipv4-*-x_x-mac-*-x.txt
+
+echo "Checking for reports and original addresses anywhere in cleaned output"
+shopt -s globstar dotglob nullglob
+forbidden=(cleaned/**/{report.yaml,obfuscation.log,*192.0.2.47*,*02:00:00:00:01:23*})
+(( ${#forbidden[@]} == 0 ))
+rc=0
+grep -rF -e '192.0.2.47' -e '02:00:00:00:01:23' cleaned >/dev/null || rc=$?
+test "$rc" -eq 1`
 			readerPodName := fmt.Sprintf("obf-reader-%d", time.Now().UnixNano()%100000)
 			readerPod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -4802,17 +4824,9 @@ var _ = ginkgo.Describe("MustGather resource", ginkgo.Ordered, func() {
 					},
 					Containers: []corev1.Container{
 						{
-							Name:  "reader",
-							Image: operatorImage,
-							Command: []string{
-								"/bin/sh", "-c",
-								// List cleaned directory and check for report.yaml and obfuscation.log
-								`echo "=== PVC top-level ===" && ls -la /pvc/collections/ 2>/dev/null &&
-echo "=== Cleaned directories ===" && find /pvc/collections -name 'cleaned' -type d 2>/dev/null &&
-echo "=== obfuscation report ===" && find /pvc/collections -name 'report.yaml' -type f 2>/dev/null | head -5 &&
-echo "=== obfuscation log ===" && find /pvc/collections -name 'obfuscation.log' -type f 2>/dev/null | head -5 &&
-echo "=== sample obfuscated content ===" && find /pvc/collections -path '*/cleaned/*' -name '*.log' -not -name 'obfuscation.log' -type f -exec head -5 {} \; 2>/dev/null | head -20`,
-							},
+							Name:    "reader",
+							Image:   operatorImage,
+							Command: []string{"/bin/bash", "-ec", verifyOutput},
 							SecurityContext: &corev1.SecurityContext{
 								AllowPrivilegeEscalation: func() *bool { b := false; return &b }(),
 								Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
@@ -4851,19 +4865,10 @@ echo "=== sample obfuscated content ===" && find /pvc/collections -path '*/clean
 				Or(Equal(corev1.PodSucceeded), Equal(corev1.PodFailed)),
 				"Reader pod should complete")
 
-			Expect(readerPod.Status.Phase).To(Equal(corev1.PodSucceeded),
-				"Reader pod should succeed")
-
 			logs, err := getContainerLogs(ns.Name, readerPodName, "reader")
 			Expect(err).NotTo(HaveOccurred(), "Failed to get reader pod logs")
-			ginkgo.GinkgoWriter.Printf("Reader pod logs:\n%s\n", logs)
-
-			Expect(logs).To(ContainSubstring("cleaned"),
-				"PVC should contain a 'cleaned' directory from obfuscation")
-			Expect(logs).To(ContainSubstring("report.yaml"),
-				"PVC should contain report.yaml (obfuscation report)")
-			Expect(logs).To(ContainSubstring("obfuscation.log"),
-				"PVC should contain obfuscation.log (obfuscation logs)")
+			Expect(readerPod.Status.Phase).To(Equal(corev1.PodSucceeded),
+				"PVC obfuscation checks failed:\n%s", logs)
 		})
 	})
 
