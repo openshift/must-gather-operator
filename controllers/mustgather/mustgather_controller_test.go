@@ -2,17 +2,27 @@ package mustgather
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/pem"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	configv1 "github.com/openshift/api/config/v1"
 	imagev1 "github.com/openshift/api/image/v1"
 	mustgatherv1 "github.com/openshift/must-gather-operator/api/v1"
 	mustgatherv1alpha1 "github.com/openshift/must-gather-operator/api/v1alpha1" //nolint:depguard // MustGatherPolicy is served only as v1alpha1.
 	mgconfig "github.com/openshift/must-gather-operator/config"
+	"github.com/openshift/must-gather-operator/pkg/localmetrics"
+	"github.com/openshift/must-gather-operator/pkg/sftptransport"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/redhat-cop/operator-utils/pkg/util"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -315,7 +325,7 @@ func TestCleanupMustGatherResources(t *testing.T) {
 	}
 }
 
-func TestHandleJobCompletion(t *testing.T) {
+func TestCompleteMustGather(t *testing.T) {
 	const operatorNs = "must-gather-operator"
 
 	tests := []struct {
@@ -525,7 +535,11 @@ func TestHandleJobCompletion(t *testing.T) {
 				}
 			}
 
-			_, err := r.handleJobCompletion(context.TODO(), logf.Log, mg, tt.status, tt.reason)
+			failureReason := ""
+			if tt.status == "Failed" {
+				failureReason = jobFailed
+			}
+			_, err := r.completeMustGather(context.TODO(), logf.Log, mg, failureReason, tt.reason)
 
 			if tt.expectError && err == nil {
 				t.Fatalf("expected error but got none")
@@ -834,8 +848,8 @@ func TestReconcile(t *testing.T) {
 						if cond.Status != metav1.ConditionTrue {
 							t.Fatalf("expected ReconcileError condition status to be True, got %s", cond.Status)
 						}
-						if cond.Reason != "ValidationFailed" {
-							t.Fatalf("expected ReconcileError condition reason to be ValidationFailed, got %s", cond.Reason)
+						if cond.Reason != "PreflightValidationFailed" {
+							t.Fatalf("expected ReconcileError condition reason to be PreflightValidationFailed, got %s", cond.Reason)
 						}
 						if !strings.Contains(cond.Message, "operator's own service account cannot be used") {
 							t.Fatalf("expected ReconcileError condition message to mention operator SA restriction, got %q", cond.Message)
@@ -1439,8 +1453,8 @@ func TestReconcile(t *testing.T) {
 				for _, cond := range out.Status.Conditions {
 					if cond.Type == "ReconcileError" {
 						foundCondition = true
-						if cond.Reason != "ValidationFailed" {
-							t.Fatalf("expected condition reason ValidationFailed, got %s", cond.Reason)
+						if cond.Reason != "PreflightValidationFailed" {
+							t.Fatalf("expected condition reason PreflightValidationFailed, got %s", cond.Reason)
 						}
 						break
 					}
@@ -1816,7 +1830,7 @@ func TestReconcile(t *testing.T) {
 			defer func() { sftpDialFunc = originalSftpDialFunc }()
 
 			// Mock SFTP dial function to always succeed
-			sftpDialFunc = func(ctx context.Context, username, password, host string) error {
+			sftpDialFunc = func(context.Context, sftptransport.Config) error {
 				return nil // Mock success - allows validation to pass and test job creation logic
 			}
 
@@ -2141,7 +2155,7 @@ func TestRunningJobKeepsInheritedPolicySnapshot(t *testing.T) {
 
 	original := sftpDialFunc
 	t.Cleanup(func() { sftpDialFunc = original })
-	sftpDialFunc = func(context.Context, string, string, string) error { return nil }
+	sftpDialFunc = func(context.Context, sftptransport.Config) error { return nil }
 
 	r := &MustGatherReconciler{
 		ReconcilerBase:             util.NewReconcilerBase(cl, s, &rest.Config{}, &record.FakeRecorder{}, nil),
@@ -2215,7 +2229,7 @@ func TestJobCreateRecordsPolicyReadForThatComputation(t *testing.T) {
 
 	original := sftpDialFunc
 	t.Cleanup(func() { sftpDialFunc = original })
-	sftpDialFunc = func(context.Context, string, string, string) error { return nil }
+	sftpDialFunc = func(context.Context, sftptransport.Config) error { return nil }
 
 	newReconciler := func(t *testing.T, objects []client.Object) (client.Client, *MustGatherReconciler) {
 		t.Helper()
@@ -2378,6 +2392,73 @@ func generateFakeClient(objs ...runtime.Object) (client.Client, *runtime.Scheme)
 	return cl, s
 }
 
+func TestReconcileJobCreateFailureKeepsProxyCredentialsPrivate(t *testing.T) {
+	proxyPassword := rand.Text()
+	proxyURL := "http://fixture-user:" + proxyPassword + "@proxy.example.test:3128"
+	t.Setenv("OPERATOR_IMAGE", "test-operator-image")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", proxyURL)
+	originalDial := sftpDialFunc
+	t.Cleanup(func() { sftpDialFunc = originalDial })
+	sftpDialFunc = func(context.Context, sftptransport.Config) error { return nil }
+
+	instance := createMustGatherObjectWithUploadTarget()
+	instance.UID = "fixture-mustgather"
+	instance.Finalizers = []string{mustGatherFinalizer}
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: instance.Spec.ServiceAccountName, Namespace: instance.Namespace},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: instance.Spec.UploadTarget.SFTP.CaseManagementAccountSecretRef.Name, Namespace: instance.Namespace},
+		Data:       map[string][]byte{"username": []byte("fixture"), "password": []byte("fixture-sftp-password")},
+	}
+	cl, s := generateFakeClient(instance, sa, secret)
+	var logs strings.Builder
+	logger := funcr.New(func(_, line string) { logs.WriteString(line + "\n") }, funcr.Options{})
+	originalLogger := log
+	t.Cleanup(func() { log = originalLogger })
+	log = logger
+	recorder := record.NewFakeRecorder(4)
+	rejected := false
+	r := &MustGatherReconciler{
+		ReconcilerBase: util.NewReconcilerBase(interceptClient{Client: cl, onCreate: func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
+			job, ok := obj.(*batchv1.Job)
+			if !ok {
+				return nil
+			}
+			rejected = true
+			if !metav1.IsControlledBy(job, instance) || job.Namespace != instance.Namespace {
+				t.Fatalf("Job lost its owner or namespace")
+			}
+			upload := findUploadContainerInJob(t, job)
+			want := corev1.EnvVar{Name: "https_proxy", Value: proxyURL}
+			if !slices.ContainsFunc(upload.Env, func(env corev1.EnvVar) bool { return env.Name == want.Name && env.Value == want.Value }) {
+				t.Fatal("expected authenticated proxy in the upload Job")
+			}
+			return apierrors.NewBadRequest("admission rejected an environment value: " + proxyURL)
+		}}, s, &rest.Config{}, recorder, nil),
+		DefaultMustGatherImage: "test-must-gather-image",
+	}
+	ctx := logf.IntoContext(t.Context(), logger)
+	key := client.ObjectKeyFromObject(instance)
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+	if !rejected || err == nil || err.Error() != "unable to create must-gather Job" {
+		t.Fatal("Reconcile did not report a sanitized Job creation failure")
+	}
+	event := ""
+	select {
+	case event = <-recorder.Events:
+	default:
+		t.Fatal("expected a Job creation error event")
+	}
+	if !strings.Contains(logs.String(), "Job creation failed") || !strings.Contains(event, "unable to create must-gather Job") {
+		t.Fatal("missing Job creation diagnostic")
+	}
+	if strings.Contains(logs.String(), proxyPassword) || strings.Contains(event, proxyPassword) {
+		t.Fatal("a Job diagnostic disclosed proxy credentials")
+	}
+}
+
 // TestSFTPCredentialValidation tests the credential validation logic added in the controller
 func TestSFTPCredentialValidation(t *testing.T) {
 	// Setup scheme
@@ -2394,7 +2475,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 		name                      string
 		secret                    *corev1.Secret
 		mustgather                *mustgatherv1.MustGather
-		mockSFTPDialFunc          func(ctx context.Context, username, password, host string) error
+		mockSFTPDialFunc          func(context.Context, sftptransport.Config) error
 		expectError               bool
 		expectedStatus            string
 		expectedCompleted         bool
@@ -2441,7 +2522,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 			expectedReasonContains:   "missing required field 'username'",
 			checkLastUpdate:          true,
 			checkCondition:           true,
-			expectedConditionReason:  "ValidationFailed",
+			expectedConditionReason:  "PreflightValidationFailed",
 			expectedConditionMessage: "missing required field 'username'",
 		},
 		{
@@ -2481,7 +2562,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 			expectedReasonContains:   "missing required field 'username'",
 			checkLastUpdate:          true,
 			checkCondition:           true,
-			expectedConditionReason:  "ValidationFailed",
+			expectedConditionReason:  "PreflightValidationFailed",
 			expectedConditionMessage: "missing required field 'username'",
 		},
 		{
@@ -2520,7 +2601,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 			expectedReasonContains:   "missing required field 'password'",
 			checkLastUpdate:          true,
 			checkCondition:           true,
-			expectedConditionReason:  "ValidationFailed",
+			expectedConditionReason:  "PreflightValidationFailed",
 			expectedConditionMessage: "missing required field 'password'",
 		},
 		{
@@ -2560,7 +2641,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 			expectedReasonContains:   "missing required field 'password'",
 			checkLastUpdate:          true,
 			checkCondition:           true,
-			expectedConditionReason:  "ValidationFailed",
+			expectedConditionReason:  "PreflightValidationFailed",
 			expectedConditionMessage: "missing required field 'password'",
 		},
 		{
@@ -2593,7 +2674,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 					},
 				},
 			},
-			mockSFTPDialFunc: func(ctx context.Context, username, password, host string) error {
+			mockSFTPDialFunc: func(context.Context, sftptransport.Config) error {
 				return errors.New("SFTP connection failed: authentication failed")
 			},
 			expectError:               false,
@@ -2603,7 +2684,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 			forbiddenReasonSubstrings: []string{"authentication failed", "SFTP connection failed"},
 			checkLastUpdate:           true,
 			checkCondition:            true,
-			expectedConditionReason:   "ValidationFailed",
+			expectedConditionReason:   "PreflightValidationFailed",
 			expectedConditionMessage:  "SFTP validation failed: " + sftpValidationFailedUserMessage,
 		},
 		{
@@ -2636,7 +2717,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 					},
 				},
 			},
-			mockSFTPDialFunc: func(ctx context.Context, username, password, host string) error {
+			mockSFTPDialFunc: func(context.Context, sftptransport.Config) error {
 				return errors.New("Connection refused: SFTP server is not running or port is blocked: dial tcp 10.0.0.1:22: connect: connection refused")
 			},
 			expectError:               false,
@@ -2646,7 +2727,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 			forbiddenReasonSubstrings: []string{"connection refused", "10.0.0.1", "SFTP server is not running", "port is blocked"},
 			checkLastUpdate:           true,
 			checkCondition:            true,
-			expectedConditionReason:   "ValidationFailed",
+			expectedConditionReason:   "PreflightValidationFailed",
 			expectedConditionMessage:  "SFTP validation failed: " + sftpValidationFailedUserMessage,
 		},
 		{
@@ -2679,7 +2760,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 					},
 				},
 			},
-			mockSFTPDialFunc: func(ctx context.Context, username, password, host string) error {
+			mockSFTPDialFunc: func(context.Context, sftptransport.Config) error {
 				// Use context.DeadlineExceeded to simulate a transient error
 				// Local retry will exhaust all attempts and then fail
 				return context.DeadlineExceeded
@@ -2691,7 +2772,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 			forbiddenReasonSubstrings: []string{"timed out", "DeadlineExceeded", "deadline exceeded"},
 			checkLastUpdate:           true,
 			checkCondition:            true,
-			expectedConditionReason:   "ValidationFailed",
+			expectedConditionReason:   "PreflightValidationFailed",
 			expectedConditionMessage:  "SFTP validation failed: " + sftpValidationFailedUserMessage,
 		},
 		{
@@ -2724,7 +2805,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 					},
 				},
 			},
-			mockSFTPDialFunc: func(ctx context.Context, username, password, host string) error {
+			mockSFTPDialFunc: func(context.Context, sftptransport.Config) error {
 				return nil // Success
 			},
 			expectError: false,
@@ -2759,7 +2840,7 @@ func TestSFTPCredentialValidation(t *testing.T) {
 				sftpDialFunc = tt.mockSFTPDialFunc
 			} else {
 				// Safety: fail if the dial is called unexpectedly
-				sftpDialFunc = func(ctx context.Context, username, password, host string) error {
+				sftpDialFunc = func(context.Context, sftptransport.Config) error {
 					t.Fatal("sftpDialFunc called unexpectedly")
 					return nil
 				}
@@ -2859,6 +2940,382 @@ func TestSFTPCredentialValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReconcileSharedSFTPPreflight(t *testing.T) {
+	t.Setenv("OPERATOR_IMAGE", "test-operator-image")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("https_proxy", "http://unused.invalid:1")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("http_proxy", "http://lowercase.invalid:1")
+
+	tlsFixture := httptest.NewTLSServer(http.NotFoundHandler())
+	ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: tlsFixture.Certificate().Raw}))
+	tlsFixture.Close()
+	transientRead := errors.New("fixture API read interrupted")
+	const caFailure = "trusted CA validation failed: configured CA bundle is empty or unusable"
+	const sftpFailure = "SFTP validation failed: " + sftpValidationFailedUserMessage
+	for _, tc := range []struct {
+		name        string
+		mode        string
+		configured  bool
+		caMissing   bool
+		managed     bool
+		bundle      string
+		binary      bool
+		readError   error
+		dialError   error
+		proxyURL    string
+		cancel      bool
+		wantCalls   int
+		wantRetry   bool
+		wantFailure string
+		wantJob     bool
+	}{
+		{name: "unconfigured system roots and default host", wantCalls: 1, wantJob: true},
+		{name: "configured managed bundle ready", configured: true, managed: true, bundle: ca, wantCalls: 1, wantJob: true},
+		{name: "configured binary bundle ready", configured: true, binary: true, bundle: ca, wantCalls: 1, wantJob: true},
+		{name: "CA ConfigMap missing", configured: true, caMissing: true, wantRetry: true},
+		{name: "managed CA bundle unavailable", configured: true, managed: true, wantRetry: true},
+		{name: "CA readiness precedes proxy policy validation", configured: true, managed: true, proxyURL: "http://proxy.test:bad", wantRetry: true},
+		{name: "CA ConfigMap read interrupted", configured: true, bundle: ca, readError: transientRead},
+		{name: "static CA bundle missing", configured: true, wantFailure: caFailure},
+		{name: "configured CA bundle malformed", configured: true, managed: true, bundle: "invalid PEM", wantFailure: caFailure},
+		{name: "gather-only waits for a managed bundle", mode: "gather", configured: true, managed: true, wantRetry: true},
+		{name: "gather-only rejects invalid static trust", mode: "gather", configured: true, bundle: "invalid PEM", wantFailure: caFailure},
+		{name: "obfuscation-only waits for a ConfigMap", mode: "obfuscate", configured: true, caMissing: true, wantRetry: true},
+		{name: "obfuscation-only accepts ready trust", mode: "obfuscate", configured: true, managed: true, bundle: ca, wantJob: true},
+		{name: "invalid proxy URL", proxyURL: "socks5://fixture-user:private@proxy.test", wantCalls: 1, wantFailure: "proxy settings validation failed: invalid proxy URL"},
+		{name: "dial timeout exhausted", dialError: context.DeadlineExceeded, wantCalls: 3, wantFailure: sftpFailure},
+		{name: "reconcile canceled during dial", cancel: true, dialError: context.Canceled, wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mg := createMustGatherObjectWithUploadTarget()
+			mg.Finalizers = []string{mustGatherFinalizer}
+			mg.Spec.ServiceAccountName = "default"
+			mg.Spec.UploadTarget.SFTP.Host = nil
+			if tc.mode != "" {
+				mg.Spec.UploadTarget = nil
+			}
+			if tc.mode == "obfuscate" {
+				mg.Spec.Obfuscate = &mustgatherv1.ObfuscateConfig{Enabled: ptr.To(true)}
+			}
+			secret := createMustGatherSecretObject()
+			secret.Data = map[string][]byte{"username": []byte("fixture"), "password": []byte("fixture-password")}
+			objects := []runtime.Object{mg, createServiceAccountObject(), secret}
+			var cmName string
+			if tc.configured {
+				cmName = "test-ca"
+			}
+			if tc.configured && !tc.caMissing {
+				cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: cmName, Namespace: mg.Namespace}}
+				if tc.managed {
+					cm.Labels = map[string]string{trustedCAInjectionLabel: "true"}
+				}
+				if tc.binary {
+					cm.BinaryData = map[string][]byte{trustedCABundleKey: []byte(tc.bundle)}
+				} else if tc.bundle != "" {
+					cm.Data = map[string]string{trustedCABundleKey: tc.bundle}
+				}
+				objects = append(objects, cm)
+			}
+
+			cl, s := generateFakeClient(objects...)
+			recorder := record.NewFakeRecorder(10)
+			r := &MustGatherReconciler{
+				ReconcilerBase: util.NewReconcilerBase(interceptClient{Client: cl, onGet: func(_ context.Context, _ client.ObjectKey, obj client.Object) error {
+					if _, ok := obj.(*corev1.ConfigMap); ok {
+						return tc.readError
+					}
+					return nil
+				}}, s, nil, recorder, nil),
+				DefaultMustGatherImage: "test-gather-image",
+				OperatorNamespace:      mg.Namespace,
+				TrustedCAConfigMap:     cmName,
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			originalDial := sftpDialFunc
+			t.Cleanup(func() { sftpDialFunc = originalDial })
+			if tc.proxyURL != "" {
+				t.Setenv("HTTPS_PROXY", tc.proxyURL)
+			}
+			var calls int
+			sftpDialFunc = func(ctx context.Context, cfg sftptransport.Config) error {
+				calls++
+				if calls > tc.wantCalls {
+					t.Fatal("unexpected SFTP preflight attempt")
+				}
+				if cfg.Target != sftptransport.DefaultHost || cfg.Username != "fixture" || cfg.Password != "fixture-password" {
+					t.Fatal("unexpected SFTP preflight inputs")
+				}
+				if (cfg.ProxyCAPEM != nil) != tc.configured || string(cfg.ProxyCAPEM) != tc.bundle {
+					t.Fatal("preflight did not use the effective configured CA")
+				}
+				if cfg.Proxy.HTTPS != os.Getenv("HTTPS_PROXY") || cfg.Proxy.HTTP != "http://lowercase.invalid:1" {
+					t.Fatal("preflight did not resolve effective proxy values")
+				}
+				if tc.proxyURL != "" {
+					return checkSFTPConnection(ctx, cfg)
+				}
+				if tc.cancel {
+					cancel()
+				}
+				return tc.dialError
+			}
+
+			key := client.ObjectKeyFromObject(mg)
+			request := reconcile.Request{NamespacedName: key}
+			errorsBefore := metricValue(t, localmetrics.MetricMustGatherErrors)
+			validationBefore := metricValue(t, localmetrics.MetricMustGatherValidationErrors)
+			res, err := r.Reconcile(ctx, request)
+			wantResult := reconcile.Result{}
+			if tc.wantRetry {
+				wantResult.RequeueAfter = trustedCARequeueDelay
+			}
+			if res != wantResult || !errors.Is(err, tc.readError) || calls != tc.wantCalls {
+				t.Fatalf("reconcile result %+v, err %v, attempts %d", res, err, calls)
+			}
+
+			updated := &mustgatherv1.MustGather{}
+			if err := cl.Get(t.Context(), key, updated); err != nil {
+				t.Fatal(err)
+			}
+			wantFailures := float64(0)
+			if tc.wantFailure != "" {
+				wantFailures = 1
+				if updated.Status == nil || !ptr.Deref(updated.Status.Completed, false) ||
+					ptr.Deref(updated.Status.Status, "") != "Failed" || ptr.Deref(updated.Status.Reason, "") != tc.wantFailure {
+					t.Fatalf("expected sanitized terminal status, got %+v", updated.Status)
+				}
+				condition := apimeta.FindStatusCondition(updated.Status.Conditions, "ReconcileError")
+				if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != "PreflightValidationFailed" || condition.Message != tc.wantFailure {
+					t.Fatalf("expected sanitized validation condition, got %+v", condition)
+				}
+				select {
+				case event := <-recorder.Events:
+					if event != "Warning ProcessingError "+tc.wantFailure {
+						t.Fatalf("unexpected event %q", event)
+					}
+				default:
+					t.Fatal("missing terminal validation event")
+				}
+				if _, err := r.Reconcile(ctx, request); err != nil {
+					t.Fatal(err)
+				}
+			} else if !tc.wantJob && updated.Status != nil {
+				t.Fatalf("waiting or canceled preflight changed status: %+v", updated.Status)
+			}
+			select {
+			case extra := <-recorder.Events:
+				t.Fatalf("unexpected event %q", extra)
+			default:
+			}
+			if metricValue(t, localmetrics.MetricMustGatherErrors)-errorsBefore != wantFailures ||
+				metricValue(t, localmetrics.MetricMustGatherValidationErrors)-validationBefore != wantFailures {
+				t.Fatalf("expected each failure counter to increase by %.0f", wantFailures)
+			}
+
+			job := &batchv1.Job{}
+			err = cl.Get(t.Context(), key, job)
+			if !tc.wantJob {
+				if !apierrors.IsNotFound(err) {
+					t.Fatalf("unexpected Job or read error: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode == "" {
+				uploader := findUploadContainerInJob(t, job)
+				if hasCA := slices.Contains(uploader.Args, "--trusted-ca-bundle="+trustedCABundlePath); hasCA != tc.configured {
+					t.Fatalf("unexpected configured trust in Job args %q", uploader.Args)
+				}
+			}
+		})
+	}
+}
+
+func TestTerminalJobCondition(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		active, failed int32
+		conditions     []batchv1.JobConditionType
+		want           batchv1.JobConditionType
+	}{
+		{name: "active", active: 1, failed: 4},
+		{name: "complete", conditions: []batchv1.JobConditionType{batchv1.JobComplete}, want: batchv1.JobComplete},
+		{name: "failure target is pending", failed: 4, conditions: []batchv1.JobConditionType{batchv1.JobFailureTarget}},
+		{name: "failed takes precedence", failed: 1, conditions: []batchv1.JobConditionType{batchv1.JobFailureTarget, batchv1.JobFailed}, want: batchv1.JobFailed},
+		{name: "retry remains", failed: 1},
+		{name: "fall back to failed count", failed: 4, want: batchv1.JobFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &batchv1.Job{
+				Spec:   batchv1.JobSpec{BackoffLimit: ptr.To[int32](3)},
+				Status: batchv1.JobStatus{Active: tc.active, Failed: tc.failed},
+			}
+			for _, condition := range tc.conditions {
+				job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{Type: condition, Status: corev1.ConditionTrue})
+			}
+			if got := terminalJobCondition(job); got != tc.want {
+				t.Fatalf("terminal Job condition = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconcileJobFailurePersistsBeforeCountingAndCleanup(t *testing.T) {
+	mg := testMustGather("mg-terminal", testCRNamespace, "mg-terminal-uid")
+	mg.Finalizers = []string{mustGatherFinalizer}
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: mg.Name, Namespace: mg.Namespace, UID: "job-terminal-uid",
+			OwnerReferences: []metav1.OwnerReference{mustGatherOwnerRef(mg)}},
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}},
+	}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: testTrustedCAConfigMap, Namespace: mg.Namespace, OwnerReferences: []metav1.OwnerReference{mustGatherOwnerRef(mg)},
+	}}
+	base, scheme := generateFakeClient(mg, job, cm)
+	cleanupErr := errors.New("temporary CA delete failure")
+	cl := &interceptClient{
+		Client: base,
+		status: &failingStatusWriter{},
+		onDelete: func(_ context.Context, obj client.Object, _ ...client.DeleteOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok {
+				return cleanupErr
+			}
+			return nil
+		},
+	}
+	recorder := record.NewFakeRecorder(4)
+	r := &MustGatherReconciler{
+		ReconcilerBase:     util.NewReconcilerBase(cl, scheme, nil, recorder, base),
+		OperatorNamespace:  testOperatorNamespace,
+		TrustedCAConfigMap: testTrustedCAConfigMap,
+	}
+	request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(mg)}
+	errorsBefore := metricValue(t, localmetrics.MetricMustGatherErrors)
+	validationBefore := metricValue(t, localmetrics.MetricMustGatherValidationErrors)
+
+	if _, err := r.Reconcile(t.Context(), request); err == nil {
+		t.Fatal("expected terminal status write to fail")
+	}
+	if metricValue(t, localmetrics.MetricMustGatherErrors) != errorsBefore || len(recorder.Events) != 0 {
+		t.Fatal("a rejected terminal status write counted or emitted a failure")
+	}
+
+	cl.status = nil
+	if _, err := r.Reconcile(t.Context(), request); !errors.Is(err, cleanupErr) {
+		t.Fatalf("expected cleanup to retry after Job deletion, got %v", err)
+	}
+	cl.onDelete = nil
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("retry cleanup after Job deletion: %v", err)
+	}
+	if err := base.Get(t.Context(), client.ObjectKeyFromObject(cm), &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected the owned CA ConfigMap to be cleaned up, got %v", err)
+	}
+	if err := base.Get(t.Context(), request.NamespacedName, &batchv1.Job{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected no replacement Job, got %v", err)
+	}
+	if err := base.Get(t.Context(), request.NamespacedName, mg); err != nil {
+		t.Fatal(err)
+	}
+	condition := apimeta.FindStatusCondition(mg.GetConditions(), "ReconcileError")
+	if condition == nil || condition.Reason != "JobFailed" || !ptr.Deref(mg.Status.Completed, false) {
+		t.Fatalf("expected persisted Job failure after cleanup, got %+v", mg.Status)
+	}
+	if len(recorder.Events) != 1 || metricValue(t, localmetrics.MetricMustGatherErrors)-errorsBefore != 1 ||
+		metricValue(t, localmetrics.MetricMustGatherValidationErrors) != validationBefore {
+		t.Fatal("expected one Job failure event and error count across attempts")
+	}
+}
+
+func TestReconcilePreservesCompletedStatus(t *testing.T) {
+	mg := createMustGatherObjectWithoutUploadTarget()
+	mg.Finalizers = []string{mustGatherFinalizer}
+	mg.Spec.ServiceAccountName = "operator"
+	cache, scheme := generateFakeClient(mg.DeepCopy())
+	mg.Status = &mustgatherv1.MustGatherStatus{
+		Status:    ptr.To("Failed"),
+		Completed: ptr.To(true),
+		Reason:    ptr.To("historical validation failure"),
+		Conditions: []metav1.Condition{{
+			Type: "ReconcileError", Status: metav1.ConditionTrue, Reason: "ValidationFailed",
+		}},
+	}
+	apiReader, _ := generateFakeClient(mg)
+	recorder := record.NewFakeRecorder(4)
+	cl := interceptClient{Client: cache, status: &failingStatusWriter{}}
+	r := &MustGatherReconciler{
+		ReconcilerBase:             util.NewReconcilerBase(cl, scheme, nil, recorder, apiReader),
+		OperatorNamespace:          mg.Namespace,
+		OperatorServiceAccountName: mg.Spec.ServiceAccountName,
+	}
+	request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(mg)}
+	if _, err := r.Reconcile(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	if len(recorder.Events) != 0 {
+		t.Fatal("completed MustGather was revalidated")
+	}
+}
+
+func TestReconcileCountsOnlyCreatedJobs(t *testing.T) {
+	t.Setenv("OPERATOR_IMAGE", "test-operator-image")
+	for _, alreadyExists := range []bool{false, true} {
+		mg := createMustGatherObjectWithoutUploadTarget()
+		mg.Spec.ServiceAccountName = "default"
+		mg.Finalizers = []string{mustGatherFinalizer}
+		base, scheme := generateFakeClient(mg, createServiceAccountObject())
+		cl := interceptClient{
+			Client: base,
+			onCreate: func(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
+				if _, isJob := obj.(*batchv1.Job); alreadyExists && isJob {
+					return apierrors.NewAlreadyExists(schema.GroupResource{Group: "batch", Resource: "jobs"}, obj.GetName())
+				}
+				return nil
+			},
+		}
+		r := &MustGatherReconciler{
+			ReconcilerBase:         util.NewReconcilerBase(cl, scheme, nil, record.NewFakeRecorder(4), nil),
+			DefaultMustGatherImage: "test-gather-image",
+		}
+		before := metricValue(t, localmetrics.MetricMustGatherTotal)
+		key := client.ObjectKeyFromObject(mg)
+		result, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := float64(1)
+		if alreadyExists {
+			want = 0
+			updated := &mustgatherv1.MustGather{}
+			if err := base.Get(t.Context(), key, updated); err != nil {
+				t.Fatal(err)
+			}
+			if result.RequeueAfter <= 0 || updated.Status != nil {
+				t.Fatalf("expected a retry without writing status for an existing Job, got %+v and %+v", result, updated.Status)
+			}
+		}
+		if got := metricValue(t, localmetrics.MetricMustGatherTotal) - before; got != want {
+			t.Fatalf("Job creation counter increased by %.0f, want %.0f (AlreadyExists = %t)", got, want, alreadyExists)
+		}
+	}
+}
+
+func metricValue(t *testing.T, counter prometheus.Counter) float64 {
+	t.Helper()
+	var metric dto.Metric
+	if err := counter.Write(&metric); err != nil {
+		t.Fatal(err)
+	}
+	return metric.GetCounter().GetValue()
 }
 
 func Test_buildJobFailureReason(t *testing.T) {

@@ -19,7 +19,8 @@ must-gather-operator/
 ├── pkg/
 │   ├── localmetrics/localmetrics.go # Two Prometheus counters (total, errors)
 │   ├── k8sutil/k8sutil.go          # Operator namespace detection (Downward API or env var)
-│   └── mustgatherutil/util.go       # Directory name generation (compact ISO 8601 timestamp + cluster ID + random)
+│   ├── mustgatherutil/             # Directory naming, obfuscation, Go archive and upload
+│   └── sftptransport/              # Shared SFTP transport for preflight and upload
 ├── build/bin/
 │   ├── upload                       # Shell: compress + SFTP upload with proxy support
 │   └── https-proxy-connect-util     # Shell: socat-based HTTPS CONNECT proxy tunneling
@@ -69,32 +70,30 @@ Metrics: built-in metrics DISABLED (BindAddress: "0"), custom OSD metrics on :80
 ```text
 Reconcile(req)
   │
-  ├─ Fetch MustGather CR (NotFound → done)
+  ├─ Fetch MustGather CR from the API (NotFound → done)
   │
   ├─ DeletionTimestamp set?
   │   YES → cleanupMustGatherResources() (unless RetainResources)
   │        → remove finalizer → Update CR → done
   │
+  ├─ Completed? → finish pending cleanup → done
   ├─ Missing finalizer? → add it → Update CR → done (requeue via update event)
   │
   ├─ SA guard: reject operator's own SA in operator namespace → validation failure
   │
-  ├─ Trusted CA ConfigMap → ensureTrustedCAConfigMap() (copy to CR namespace)
   │
   ├─ Lookup Job (same name as CR)
   │   │
   │   ├─ NotFound → CREATE PATH:
+  │   │   ├─ Prepare and validate configured CA bundle (requeue while pending)
   │   │   ├─ Build Job template (getJobFromInstance)
   │   │   ├─ Validate ServiceAccount exists
   │   │   ├─ Validate SFTP secret (username/password fields, connectivity test)
-  │   │   ├─ CreateResourceIfNotExists(Job)
-  │   │   └─ MetricMustGatherTotal.Inc()
+  │   │   └─ Create Job and count successful creation
   │   │
   │   └─ Found → STATUS PATH:
-  │       ├─ Active > 0     → log "still running", update status
-  │       ├─ Succeeded > 0  → handleJobCompletion("Completed")
-  │       └─ Failed > backoffLimit → MetricMustGatherErrors.Inc()
-  │                                → handleJobCompletion("Failed")
+  │       ├─ Active or awaiting a terminal condition → update status
+  │       └─ Terminal → persist completion, record any failure, and clean up
   │
   └─ ManageSuccess() → set ReconcileSuccess condition
 ```
@@ -125,27 +124,24 @@ Job (backoffLimit: 3, restartPolicy: Never)
 │
 ├── Container: "upload" (when UploadTarget is configured OR obfuscation is enabled)
 │   ├── Image: OPERATOR_IMAGE
-│   ├── Command: poll for gather completion (pgrep), then /usr/local/bin/upload
+│   ├── Command: wait for gather success, then must-gather-operator upload
 │   ├── Mounts: /must-gather (input), /must-gather-upload (staging), /etc/pki/tls/certs (optional)
 │   └── Env: username, password (SecretKeyRef), caseid, host, internal_user,
 │            must_gather_output, must_gather_upload, FILENAME_PREFIX,
 │            http_proxy, https_proxy, no_proxy
 │
-├── ShareProcessNamespace: true (upload uses pgrep to detect gather completion)
+├── ShareProcessNamespace: true (upload observes the gather PID)
 ├── Volumes: must-gather-output (emptyDir or PVC), must-gather-upload (emptyDir),
 │            trusted-ca (ConfigMap, optional)
 ├── Affinity: prefer infra nodes (node-role.kubernetes.io/infra, weight 1)
 └── Toleration: NoSchedule on infra nodes
 ```
 
-**Upload polling**: 5 consecutive "no gather process" checks with 30s sleep between, plus 120s sleeps while gather is running.
+The gather wrapper uses the completion marker and PID fallback. The upload container checks the success marker before starting Go. Source-PVC Jobs invoke Go directly.
 
-### Upload Script (`build/bin/upload`)
+### Go upload command
 
-1. Compress: `tar --ignore-failed-read -caf <output>.tar.gz <input>/`
-2. Remote path: `${caseid}_${FILENAME_PREFIX}.tar.gz` (internal users: `${username}/` prefix)
-3. Transfer: `sshpass -e sftp` with `StrictHostKeyChecking=no`
-4. Proxy: HTTP → `nc --proxy`, HTTPS → `socat` TLS tunnel via `https-proxy-connect-util`
+The command runs optional obfuscation, finalizes a local tar.gz, and uploads through the shared SFTP transport. It uses `${caseid}_${FILENAME_PREFIX}.tar.gz` as the remote name and prefixes `${username}/` for internal users. The command cleans up the local archive after acknowledgements and remote close succeed.
 
 ## Trusted CA ConfigMap Replication
 
@@ -161,65 +157,25 @@ Job (backoffLimit: 3, restartPolicy: Never)
 | Metric | Type | Trigger |
 |---|---|---|
 | `must_gather_operator_must_gather_total` | Counter | Job created successfully |
-| `must_gather_operator_must_gather_errors` | Counter | Job failed (exceeded backoffLimit) |
+| `must_gather_operator_must_gather_errors` | Counter | Persisted terminal MustGather failure |
+| `must_gather_operator_must_gather_validation_errors` | Counter | Persisted terminal pre-Job validation failure |
 
 Served via OSD custom metrics on `:8080/metrics`. Controller-runtime built-in metrics are disabled.
 
-## SFTP Validation (`validation.go`)
+## SFTP Validation
 
-Pre-flight connectivity check before Job creation.
+Preflight opens and closes an authenticated session using the same `pkg/sftptransport` code as the uploader. The controller tests replace `sftpDialFunc`. Transport tests cover proxy routing, verified HTTPS, authentication, cancellation, and SFTP operations.
 
-### Dependency Injection via Package-Level Vars
-
-All external I/O functions are replaceable package-level vars for testability:
-
-| Variable | Purpose |
-|---|---|
-| `sftpDialFunc` | Top-level SFTP connection test |
-| `netDialFunc` | TCP dial (proxy-aware) |
-| `sshNewClientConnFunc` | SSH handshake |
-| `verifySFTPSubsystemFunc` | SFTP subsystem check |
-| `sftpNewClientFunc` | SFTP client creation |
-| `getProxyURLForAddr` | Proxy URL resolution |
-
-### Connection Flow
-
-`checkSFTPConnection` follows a layered protocol upgrade:
-1. Normalize host address (add default port 22, bracket IPv6 via `net.JoinHostPort`/`net.SplitHostPort`)
-2. TCP dial via `netDialFunc` (proxy-aware)
-3. SSH handshake via `sshNewClientConnFunc` (upgrades TCP → SSH)
-4. Verify SFTP subsystem via `verifySFTPSubsystemFunc` (upgrades SSH → SFTP)
-
-Each layer wraps errors with `classifySFTPError` before returning. When a layer fails, all resources from prior layers must be closed.
-
-### Error Classification
-
-`IsTransientError` classifies for retry: `context.DeadlineExceeded`, `context.Canceled`, `net.Error.Timeout()` are transient. Auth failures, connection refused, DNS errors are not.
-
-`classifySFTPError` translates raw errors into user-friendly messages (authentication, connection refused, host unreachable, DNS failure, timeout, connection reset, SFTP subsystem unavailable).
-
-### Retry Logic
-
-`validateSFTPWithRetry` retries up to `MaxSFTPValidationRetries` (3) times. Only transient errors trigger retry. No backoff delay (SSH dial timeout of 5s provides pacing). Non-transient errors return immediately.
-
-### HTTP Proxy Support
-
-**Go side** (`validation.go`): `httpproxy.FromEnvironment()` reads proxy env vars on every call (no caching). `proxyDialContext` establishes HTTP CONNECT tunnel with `Proxy-Authorization: Basic` header over raw TCP. Default ports: HTTP=3128, HTTPS=3129. **Limitation**: The `https` proxy URL scheme only changes the default port; the CONNECT request and credentials are sent over an unencrypted TCP connection regardless of scheme. The subsequent SSH handshake encrypts the SFTP session itself.
-
-**Shell side** (`build/bin/upload`): HTTP proxy via `nc --proxy`, HTTPS proxy via `socat` TLS tunnel through `https-proxy-connect-util`.
-
-Proxy env vars flow: operator process → `proxy.ReadProxyVarsFromEnv()` → upload container env vars (lowercase `http_proxy`, `https_proxy`, `no_proxy`). Both paths must handle proxy authentication consistently.
-
-### Security
-
-`InsecureIgnoreHostKey` used intentionally (matches upload script's `StrictHostKeyChecking=no`). This is a known, accepted trade-off documented in the codebase (`#nosec G106`). The operator connects exclusively to Red Hat's managed SFTP endpoint (`sftp.access.redhat.com`); host-key verification is disabled because the server's key may rotate without notice. Compensating controls: credentials are validated before Job creation, transfer occurs over SSH (encrypted in transit), and the connection target is immutable via CEL-enforced spec. Remediation plan: restore host-key verification if Red Hat publishes a stable host key or key-distribution mechanism. SSH directory at `/tmp/must-gather-operator/.ssh/` with restrictive permissions (700/600). Password passed via `SSHPASS` env var and `sshpass -e` — never on the command line.
+The controller forwards effective proxy values in lowercase Job variables. Configured proxy trust uses the same CR-namespace bundle through the controller API and the upload volume. The preflight dial limit and retry policy remain separate from upload. See [the upload design](../../../docs/design/upload.md) for the connection and failure contracts.
 
 ## FIPS Mode
 
-Build-time only (`Makefile:1` → `FIPS_ENABLED=true`):
-- Build tag: `fips_enabled`
-- `GOEXPERIMENT=boringcrypto` for BoringCrypto-backed crypto
-- `ensure-fips` target runs `configure-fips.sh` — generally requires building inside the provided Dockerfile
+The release and coverage builds use CGO and the `fips_enabled` tag. The
+`ensure-fips` target generates the startup banner. The tag disables MD5 proxy
+Digest authentication. SSH uses the SSH library's defaults in ordinary
+runtime mode. When Go reports FIPS mode, `GOLANG_FIPS=1` enables Red Hat's FIPS
+mode, or the Linux kernel reports FIPS mode, both SFTP callers use the restricted
+SSH algorithms and disable MD5 proxy Digest authentication.
 
 ## Environment Variables
 
@@ -290,9 +246,7 @@ return nil, fmt.Errorf("%w: %v", errImageValidation, err)
 
 ### Validation Failures (Terminal)
 
-`setValidationFailureStatus` sets `Status=Failed`, `Completed=true`, emits `ReconcileError` condition with `Reason: "ValidationFailed"`, and returns `(Result{}, nil)` (no requeue). Validation type constants live in `constant.go`: `ValidationServiceAccount`, `ValidationSFTPCredentials`, `ValidationImageStream`.
-
-When `Status().Update()` fails after validation, fall through to `ManageError` for retry.
+`setValidationFailureStatus` persists `Status=Failed`, `Completed=true`, and `ReconcileError` with reason `PreflightValidationFailed`. Terminal Job failures use `JobFailed`. A failed status write requeues before any terminal warning or counter is recorded.
 
 ### Logging Conventions
 
@@ -301,8 +255,8 @@ Request-scoped logger: `reqLogger := log.WithValues("Request.Namespace", ..., "R
 ### Metrics Increment Rules
 
 - `MetricMustGatherTotal`: Increment once when Job is created (not on retries/requeues)
-- `MetricMustGatherErrors`: Increment once when Job's `Status.Failed > backoffLimit` (not for validation failures or transient errors)
-- Never increment counters inside retry loops
+- `MetricMustGatherErrors` counts each persisted terminal failure once.
+- `MetricMustGatherValidationErrors` counts the pre-Job subset of terminal failures.
 
 ## Security Considerations
 
@@ -344,7 +298,7 @@ Do not call `ManageError` for transient errors — it writes a status condition 
 
 - **No resource requests/limits**: Deliberate omission — must-gather collection is memory-intensive and varies by cluster size
 - **No `ActiveDeadlineSeconds`**: Timeout enforcement at shell level via `timeout %v` in gather command
-- **`BackoffLimit=3`**: Controller checks `Status.Failed > backoffLimit` for terminal failure detection. Update both template and controller if changed
+- **`BackoffLimit=3`**: The failed count is compared with the backoff limit as a fallback for an inactive Job with no applicable condition.
 
 ### Controller Manager Settings
 

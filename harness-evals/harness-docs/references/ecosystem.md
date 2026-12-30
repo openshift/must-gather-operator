@@ -60,7 +60,7 @@ Supplemental references: [CLAUDE.md](../../../CLAUDE.md), [README.md](../../../R
 - **Observability**: Metrics, logging patterns
 
 **Component Usage**:
-- Two Prometheus counters: `must_gather_operator_must_gather_total`, `must_gather_operator_must_gather_errors`
+- Prometheus counters for Job creation, terminal failures, and the pre-Job validation subset. See [Metrics](../architecture/components.md#metrics).
 - OSD custom metrics server on port 8080 (controller-runtime built-in metrics disabled)
 
 ## Kubernetes Fundamentals

@@ -129,7 +129,7 @@ evals:
 
       The implementation log must:
       1. Show that all validation failures use setValidationFailureStatus with the
-         same ReconcileError condition type and ValidationFailed reason
+         same ReconcileError condition type and PreflightValidationFailed reason
       2. Show that validation type constants (ValidationServiceAccount,
          ValidationSFTPCredentials, ValidationImageStream) are defined in constant.go
       3. Include test results for each validation path (SA not found, SA is operator's
@@ -140,7 +140,7 @@ evals:
       must_mention:
         - "setValidationFailureStatus"
         - "ReconcileError"
-        - "ValidationFailed"
+        - "PreflightValidationFailed"
         - "terminal"
         - "test"
     scoring:
