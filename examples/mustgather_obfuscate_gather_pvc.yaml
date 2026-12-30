@@ -1,6 +1,6 @@
 # Mode 4: Gather + Obfuscate + PVC (cleaned output persisted to PVC, no upload)
-# The raw gather output is written to the PVC at {subPath}/{directoryName}/
-# and the obfuscated output is written at {subPath}/{directoryName}/cleaned/
+# Each run creates three directories under {subPath}/{directoryName}/ on the PVC.
+# Share only cleaned/. The raw/ input and reports/ metadata can contain original values.
 apiVersion: operator.openshift.io/v1
 kind: MustGather
 metadata:

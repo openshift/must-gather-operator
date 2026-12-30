@@ -117,7 +117,7 @@ Skipped entirely when `retainResourcesOnCompletion: true`.
 
 ```text
 Job (backoffLimit: 3, restartPolicy: Never)
-├── Container: "gather"
+├── Container: "gather" (omitted for an existing obfuscation source PVC)
 │   ├── Image: DEFAULT_MUST_GATHER_IMAGE or ImageStream-resolved
 │   ├── Command: timeout-wrapped /usr/bin/gather or /usr/bin/gather_audit_logs
 │   ├── Mounts: /must-gather (output), /etc/pki/tls/certs (CA, optional)
@@ -125,27 +125,29 @@ Job (backoffLimit: 3, restartPolicy: Never)
 │
 ├── Container: "upload" (when UploadTarget is configured OR obfuscation is enabled)
 │   ├── Image: OPERATOR_IMAGE
-│   ├── Command: poll for gather completion (pgrep), then /usr/local/bin/upload
+│   ├── Command: wait for a successful gather or run /usr/local/bin/upload directly in source mode
 │   ├── Mounts: /must-gather (input), /must-gather-upload (staging), /etc/pki/tls/certs (optional)
 │   └── Env: username, password (SecretKeyRef), caseid, host, internal_user,
 │            must_gather_output, must_gather_upload, FILENAME_PREFIX,
 │            http_proxy, https_proxy, no_proxy
 │
-├── ShareProcessNamespace: true (upload uses pgrep to detect gather completion)
+├── ShareProcessNamespace: true (upload can check the gather PID)
 ├── Volumes: must-gather-output (emptyDir or PVC), must-gather-upload (emptyDir),
 │            trusted-ca (ConfigMap, optional)
 ├── Affinity: prefer infra nodes (node-role.kubernetes.io/infra, weight 1)
 └── Toleration: NoSchedule on infra nodes
 ```
 
-**Upload polling**: 5 consecutive "no gather process" checks with 30s sleep between, plus 120s sleeps while gather is running.
+For a fresh gather, the upload container checks for the completion marker or the exit of a previously observed gather PID every five seconds. It runs the upload script only if the success marker exists.
+
+When obfuscating a fresh gather on a PVC, both containers mount the run's `raw/` subdirectory at `/must-gather` and the run directory at `/must-gather-upload` on the same volume. This keeps `cleaned/` and `reports/` outside the input tree on retries. For an existing source PVC, the upload container mounts the input read-only and uses an emptyDir for its workspace.
 
 ### Upload Script (`build/bin/upload`)
 
-1. Compress: `tar --ignore-failed-read -caf <output>.tar.gz <input>/`
-2. Remote path: `${caseid}_${FILENAME_PREFIX}.tar.gz` (internal users: `${username}/` prefix)
-3. Transfer: `sshpass -e sftp` with `StrictHostKeyChecking=no`
-4. Proxy: HTTP → `nc --proxy`, HTTPS → `socat` TLS tunnel via `https-proxy-connect-util`
+1. When obfuscation is enabled, write diagnostics to `cleaned/` and keep the replacement report and verbose log in the private `reports/` directory. Stop if obfuscation fails.
+2. If SFTP is configured, archive only `cleaned/` for an obfuscated gather and stop on read errors. Other gathers archive the original output with `--ignore-failed-read`.
+3. Upload to `${caseid}_${FILENAME_PREFIX}.tar.gz` with `sshpass -e sftp` and `StrictHostKeyChecking=no`. Internal users have a `${username}/` prefix.
+4. HTTP proxies use `nc --proxy`. HTTPS proxies use a `socat` TLS tunnel via `https-proxy-connect-util`.
 
 ## Trusted CA ConfigMap Replication
 
@@ -323,7 +325,7 @@ New RBAC additions must be reflected in both the deploy manifest and kubebuilder
 ### Container Security
 
 - **Non-root**: Dockerfile `USER 65534:65534` (nobody)
-- **Process namespace sharing**: `ShareProcessNamespace: true` allows containers to see each other's processes (upload detects gather completion via `pgrep`)
+- **Process namespace sharing** lets the upload container check the gather PID in `/proc` if gather exits without a completion marker.
 - **Volumes**: `trusted-ca` ConfigMap volume mounted `ReadOnly: true` at `/etc/pki/tls/certs`. Never mount CA bundles as read-write
 
 ### Trusted CA Bundle

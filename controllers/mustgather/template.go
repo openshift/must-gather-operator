@@ -30,7 +30,7 @@ const (
 
 	gatherCommandBinaryAudit   = "gather_audit_logs"
 	gatherCommandBinaryNoAudit = "gather"
-	gatherCommand              = gatherTrapPrefix + "\nset -o pipefail\ntimeout %v bash -x -c -- '/usr/bin/%v' 2>&1 | tee /must-gather/must-gather.log\nstatus=${PIPESTATUS[0]}\nif [[ $status -ne 0 ]]; then\n  rm -f " + gatherSuccessMarkerPath + "\n  exit $status\nfi\ntouch " + gatherSuccessMarkerPath
+	gatherCommand              = "%s\nset -o pipefail\ntimeout %v bash -x -c -- '/usr/bin/%v' 2>&1 | tee /must-gather/must-gather.log\nstatus=${PIPESTATUS[0]}\nif [[ $status -ne 0 ]]; then\n  rm -f " + gatherSuccessMarkerPath + "\n  exit $status\nfi\ntouch " + gatherSuccessMarkerPath
 	gatherContainerName        = "gather"
 
 	// Environment variables for time-based log filtering
@@ -83,6 +83,28 @@ func outputSubPath(storage *mustgatherv1.Storage, directoryName string) (string,
 	base = strings.Trim(base, "/")
 
 	return path.Join(base, directoryName), true
+}
+
+func gatherAndUploadMounts(storage *mustgatherv1.Storage, directoryName string, obfuscate *mustgatherv1.ObfuscateConfig) (corev1.VolumeMount, corev1.VolumeMount) {
+	output := corev1.VolumeMount{Name: outputVolumeName, MountPath: volumeMountPath}
+	workspace := corev1.VolumeMount{Name: uploadVolumeName, MountPath: volumeUploadMountPath}
+	if hasObfuscateSource(obfuscate) {
+		output.ReadOnly = true
+		output.SubPath = strings.Trim(derefString(obfuscate.Source.SubPath), "/")
+		return output, workspace
+	}
+
+	if runPath, hasPVC := outputSubPath(storage, directoryName); hasPVC {
+		output.SubPath = runPath
+		if isObfuscateEnabled(obfuscate) {
+			// Keep cleaned output and private reports outside the input tree, even on retries.
+			// Reuse the same PVC volume to avoid CSI multi-attach failures.
+			output.SubPath = path.Join(runPath, "raw")
+			workspace.Name = outputVolumeName
+			workspace.SubPath = runPath
+		}
+	}
+	return output, workspace
 }
 
 // GatherTimeFilter holds the time-based filtering options for log collection
@@ -323,17 +345,15 @@ func getGatherContainer(image string, audit bool, timeout time.Duration, storage
 		commandBinary = gatherCommandBinaryNoAudit
 	}
 
-	volumeMount := corev1.VolumeMount{
-		MountPath: volumeMountPath,
-		Name:      outputVolumeName,
-	}
-
-	subPath, hasPVC := outputSubPath(storage, directoryName)
-	if hasPVC {
-		volumeMount.SubPath = subPath
-	}
-
+	volumeMount, workspace := gatherAndUploadMounts(storage, directoryName, obfuscate)
 	volumeMounts := []corev1.VolumeMount{volumeMount}
+	gatherPrefix := gatherTrapPrefix
+	if workspace.Name == outputVolumeName {
+		// The recursive handoff of /must-gather only covers raw/. Allow the
+		// upload UID to create cleaned/ and reports/ in the parent directory.
+		volumeMounts = append(volumeMounts, workspace)
+		gatherPrefix += "\nchown 65534:65534 " + volumeUploadMountPath + " || true"
+	}
 
 	// Add trusted CA mount if configmap name is provided
 	if trustedCAConfigMapName != "" {
@@ -354,14 +374,14 @@ func getGatherContainer(image string, audit bool, timeout time.Duration, storage
 		if shouldAppendObfuscateChown(obfuscate) {
 			// Wrap the custom command so chown still runs for the upload container (UID 65534).
 			// "$@" re-executes the original command+args with proper quoting preserved.
-			wrappedCmd := gatherTrapPrefix + "\n\"$@\"\n" + obfuscateChownSuffix
+			wrappedCmd := gatherPrefix + "\n\"$@\"\n" + obfuscateChownSuffix
 			container.Command = []string{"/bin/bash", "-c", wrappedCmd, "--"}
 			allArgs := make([]string, 0, len(command)+len(args))
 			allArgs = append(allArgs, command...)
 			allArgs = append(allArgs, args...)
 			container.Args = allArgs
 		} else {
-			wrappedCmd := gatherTrapPrefix + "\n\"$@\"\n" + gatherSuccessMarkerSuffix
+			wrappedCmd := gatherPrefix + "\n\"$@\"\n" + gatherSuccessMarkerSuffix
 			container.Command = []string{"/bin/bash", "-c", wrappedCmd, "--"}
 			allArgs := make([]string, 0, len(command)+len(args))
 			allArgs = append(allArgs, command...)
@@ -369,7 +389,7 @@ func getGatherContainer(image string, audit bool, timeout time.Duration, storage
 			container.Args = allArgs
 		}
 	} else {
-		gatherCmd := fmt.Sprintf(gatherCommand, math.Ceil(timeout.Seconds()), commandBinary)
+		gatherCmd := fmt.Sprintf(gatherCommand, gatherPrefix, math.Ceil(timeout.Seconds()), commandBinary)
 		if shouldAppendObfuscateChown(obfuscate) {
 			gatherCmd += "\n" + obfuscateChownSuffix
 		}
@@ -422,40 +442,7 @@ func getUploadContainer(
 	uploadCommandWithSSH := fmt.Sprintf("mkdir -p %s; touch %s; chmod 700 %s; chmod 600 %s; %s",
 		sshDir, knownHostsFile, sshDir, knownHostsFile, uploadCmd)
 
-	outputMount := corev1.VolumeMount{
-		MountPath: volumeMountPath,
-		Name:      outputVolumeName,
-	}
-	if hasObfuscateSource(obfuscate) {
-		outputMount.ReadOnly = true
-		if subPath := strings.Trim(derefString(obfuscate.Source.SubPath), "/"); subPath != "" {
-			outputMount.SubPath = subPath
-		}
-	} else {
-		subPath, hasPVC := outputSubPath(storage, directoryName)
-		if hasPVC {
-			outputMount.SubPath = subPath
-		}
-	}
-
-	uploadMount := corev1.VolumeMount{
-		MountPath: volumeUploadMountPath,
-		Name:      uploadVolumeName,
-	}
-	// Source mode: upload mount stays on emptyDir. Obfuscation reads from
-	// the source PVC (read-only) and writes cleaned output to emptyDir.
-	// The upload script then tars and uploads from emptyDir.
-	if isObfuscateEnabled(obfuscate) && !hasObfuscateSource(obfuscate) &&
-		storage != nil && storage.Type == mustgatherv1.StorageTypePersistentVolume {
-		// Gather mode with PVC: reuse the output volume (already PVC-backed)
-		// for the upload mount instead of creating a duplicate PVC Volume,
-		// which causes CSI multi-attach failures.
-		uploadMount.Name = outputVolumeName
-		base := strings.TrimSpace(derefString(storage.PersistentVolume.SubPath))
-		base = strings.Trim(base, "/")
-		uploadMount.SubPath = path.Join(base, directoryName)
-	}
-
+	outputMount, uploadMount := gatherAndUploadMounts(storage, directoryName, obfuscate)
 	volumeMounts := []corev1.VolumeMount{outputMount, uploadMount}
 
 	if shouldMountTrustedCAConfigMap {

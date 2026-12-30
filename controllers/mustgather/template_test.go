@@ -143,31 +143,72 @@ func TestNetworkLabelsAcrossJobModes(t *testing.T) {
 	}
 }
 
-func TestNetworkLabelsPreserveSharedMountConsistency(t *testing.T) {
-	for _, base := range []string{"", "   ", "/", "//", "  //  ", "collections"} {
+func TestGatherObfuscatePVCWithSFTPIsolatesRawInput(t *testing.T) {
+	for _, base := range []string{"", "   ", "/", "//", "  //  ", "collections", " /collections/nested/ "} {
 		t.Run(fmt.Sprintf("base=%q", base), func(t *testing.T) {
 			mg := mustgatherv1.MustGather{ObjectMeta: metav1.ObjectMeta{Name: "gather", Namespace: "ns"}, Spec: mustgatherv1.MustGatherSpec{
-				Obfuscate: &mustgatherv1.ObfuscateConfig{Enabled: ptr.To(true)},
-				Storage:   &mustgatherv1.Storage{Type: mustgatherv1.StorageTypePersistentVolume, PersistentVolume: mustgatherv1.PersistentVolumeConfig{Claim: mustgatherv1.PersistentVolumeClaimReference{Name: "pvc"}, SubPath: ptr.To(base)}},
+				Obfuscate:  &mustgatherv1.ObfuscateConfig{Enabled: ptr.To(true)},
+				GatherSpec: &mustgatherv1.GatherSpec{Command: []string{"/custom"}},
+				Storage: &mustgatherv1.Storage{Type: mustgatherv1.StorageTypePersistentVolume, PersistentVolume: mustgatherv1.PersistentVolumeConfig{
+					Claim: mustgatherv1.PersistentVolumeClaimReference{Name: "pvc"}, SubPath: ptr.To(base),
+				}},
+				UploadTarget: &mustgatherv1.UploadTargetSpec{Type: mustgatherv1.UploadTypeSFTP, SFTP: &mustgatherv1.SFTPSpec{
+					CaseID: "123", CaseManagementAccountSecretRef: v1.LocalObjectReference{Name: "creds"},
+				}},
 			}}
 			job := getJobTemplate("image", "upload", mg, "", "invocation")
-			want := "invocation"
-			if base == "collections" {
-				want = "collections/invocation"
+			runPath := "invocation"
+			switch base {
+			case "collections":
+				runPath = "collections/invocation"
+			case " /collections/nested/ ":
+				runPath = "collections/nested/invocation"
 			}
-			consumers := 0
-			for _, container := range job.Spec.Template.Spec.Containers {
-				for _, mount := range container.VolumeMounts {
-					if mount.Name == outputVolumeName {
-						consumers++
-						if mount.SubPath != want || mount.SubPathExpr != "" {
-							t.Fatalf("%s mount drifted: %#v", container.Name, mount)
-						}
-					}
+			gather := findGatherContainerInJob(t, job)
+			upload := findUploadContainerInJob(t, job)
+			if !strings.HasPrefix(gather.Command[2], gatherTrapPrefix+"\nchown 65534:65534 "+volumeUploadMountPath+" || true\n") {
+				t.Fatalf("expected workspace ownership handoff after gather markers, got %q", gather.Command[2])
+			}
+			want := []v1.VolumeMount{
+				{Name: outputVolumeName, MountPath: volumeMountPath, SubPath: runPath + "/raw"},
+				{Name: outputVolumeName, MountPath: volumeUploadMountPath, SubPath: runPath},
+			}
+			for _, container := range []v1.Container{gather, upload} {
+				if !reflect.DeepEqual(container.VolumeMounts, want) {
+					t.Fatalf("%s mounts = %#v, want %#v", container.Name, container.VolumeMounts, want)
 				}
 			}
-			if consumers < 2 {
-				t.Fatal("missing shared output consumer")
+		})
+	}
+}
+
+func TestGatherWithEmptyDirWorkspace(t *testing.T) {
+	pvc := &mustgatherv1.Storage{
+		Type: mustgatherv1.StorageTypePersistentVolume,
+		PersistentVolume: mustgatherv1.PersistentVolumeConfig{
+			Claim: mustgatherv1.PersistentVolumeClaimReference{Name: "pvc"},
+		},
+	}
+	for _, tt := range []struct {
+		name      string
+		storage   *mustgatherv1.Storage
+		obfuscate bool
+		inputPath string
+	}{
+		{name: "disabled obfuscation with PVC", storage: pvc, inputPath: "invocation"},
+		{name: "enabled obfuscation without PVC", obfuscate: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config := &mustgatherv1.ObfuscateConfig{Enabled: ptr.To(tt.obfuscate)}
+			gather := getGatherContainer("image", false, 0, tt.storage, "", nil, nil, nil, "invocation", config)
+			upload := getUploadContainer("upload", tt.storage, "", "", "", false, nil, config, "invocation")
+			input := v1.VolumeMount{Name: outputVolumeName, MountPath: volumeMountPath, SubPath: tt.inputPath}
+			workspace := v1.VolumeMount{Name: uploadVolumeName, MountPath: volumeUploadMountPath}
+			if !reflect.DeepEqual(gather.VolumeMounts, []v1.VolumeMount{input}) || strings.Contains(gather.Command[2], volumeUploadMountPath) {
+				t.Fatalf("unexpected gather workspace access in %s", tt.name)
+			}
+			if !reflect.DeepEqual(upload.VolumeMounts, []v1.VolumeMount{input, workspace}) {
+				t.Fatalf("unexpected upload mounts: %#v", upload.VolumeMounts)
 			}
 		})
 	}
@@ -871,6 +912,9 @@ func Test_getJobTemplate_GatherObfuscatePVC(t *testing.T) {
 			// Gather container must be present (no obfuscate.source)
 			gather := findGatherContainerInJob(t, job)
 			gatherCmd := gather.Command[2]
+			if !strings.Contains(gatherCmd, "chown 65534:65534 "+volumeUploadMountPath) {
+				t.Fatalf("expected gather command to hand off the PVC workspace, got %q", gatherCmd)
+			}
 			if !strings.Contains(gatherCmd, obfuscateChownSuffix) {
 				t.Fatalf("expected gather command to contain chown suffix for obfuscation, got %q", gatherCmd)
 			}
@@ -914,6 +958,12 @@ func Test_getJobTemplate_GatherObfuscatePVC(t *testing.T) {
 			}
 			base := strings.Trim(strings.TrimSpace(tt.subPath), "/")
 			wantSubPath := path.Join(base, directoryName)
+			for _, container := range []v1.Container{gather, upload} {
+				input := container.VolumeMounts[0]
+				if input.Name != outputVolumeName || input.MountPath != volumeMountPath || input.SubPath != wantSubPath+"/raw" {
+					t.Fatalf("%s must mount only raw input at %s, got %#v", container.Name, volumeMountPath, input)
+				}
+			}
 			if uploadMount.SubPath != wantSubPath {
 				t.Fatalf("expected upload mount SubPath %q, got %q", wantSubPath, uploadMount.SubPath)
 			}

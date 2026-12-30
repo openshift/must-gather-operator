@@ -46,6 +46,22 @@ spec:
 
 The operator supports obfuscation of must-gather bundles before upload, consistently replacing sensitive data such as IP addresses and MAC addresses. Obfuscation is enabled by setting `obfuscate.enabled: true` in the CR spec.
 
+**Share only `cleaned/`.** When obfuscation is enabled, SFTP uploads contain only this directory. For a fresh gather with PVC storage, each run has three directories under `<subPath>/<directoryName>/`.
+
+| Directory | Contents |
+| --- | --- |
+| `raw/` | Original diagnostics. Keep private. |
+| `cleaned/` | Diagnostics processed according to the configured rules. Review these before sharing. |
+| `reports/` | Private `report.yaml` with original-to-replacement mappings and `obfuscation.log` with original filenames. |
+
+Without PVC storage, the reports live only in the Job's temporary workspace. When reprocessing a gather, point `obfuscate.source.subPath` at its `raw/` directory. For older runs without a `raw/` directory, copy the original diagnostics into a separate directory first.
+
+The operator stops before upload if the input contains private metadata from a previous run, including a standalone generated `report.yaml` or `obfuscation.log`. It also rejects `.tar.gz` and `.tgz` inputs because the cleaner preserves archive member names and cannot recursively clean nested archives. Reprocess the raw, unpacked diagnostics from a dedicated `raw/` directory.
+
+Obfuscation omits symbolic links from `cleaned/` under both default and custom rules. The original links remain in the input. The cleaner inspects YAML and JSON files during its initial scan, so links with those extensions must use relative paths that resolve to regular files within the input directory.
+
+For standalone `obfuscate` commands, use `--report-dir` to keep the mapping in a dedicated writable directory. The command sets directory permissions to `0700` and replaces `report.yaml` (mode `0600`) only after a successful run. The parent directory can be read-only. If you omit the flag, the mapping is discarded.
+
 Three operational modes are supported:
 
 1. **Gather + Obfuscate + Upload** — collect, redact, then upload via SFTP:
@@ -79,8 +95,11 @@ spec:
   obfuscate:
     enabled: true
   storage:
-    pvc:
-      claim: must-gather-pvc
+    type: PersistentVolume
+    persistentVolume:
+      claim:
+        name: must-gather-pvc
+      subPath: collections
 ```
 
 3. **Obfuscate + Upload from source** — redact an existing bundle on a PVC and upload:
@@ -95,8 +114,9 @@ spec:
   obfuscate:
     enabled: true
     source:
-      pvc:
-        claim: existing-bundle-pvc
+      claim:
+        name: existing-bundle-pvc
+      subPath: must-gather-data
   uploadTarget:
     type: SFTP
     sftp:
