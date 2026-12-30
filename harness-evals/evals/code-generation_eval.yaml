@@ -237,16 +237,14 @@ evals:
 
       The code must:
       1. Set the resource status to a terminal state (e.g., Status=Failed, Completed=true)
-         for validation errors — indicating no further reconciliation will occur
+         for validation errors, ending the operation before a Job is created
       2. Use a single, repo-consistent condition type for all validation failures (e.g.,
          a general reconcile-error type) with a specific reason value (e.g.,
-         ValidationFailed) — NOT distinct condition types per failure category
+         PreflightValidationFailed) for every preflight validation category
       3. Include the validation category string in the condition message for
          debuggability — allowing operators to distinguish different validation failures
          from the status output without needing to check logs
-      4. Emit an observable event (Warning-level) via the event recorder for each
-         validation failure, providing an additional observability channel beyond status
-         conditions
+      4. Emit a Warning event once after the terminal validation status is persisted
       5. Return a terminal reconcile result (no requeue) because the spec is immutable
          and retrying with the same input is pointless — fall through to error
          management only if the status update itself fails

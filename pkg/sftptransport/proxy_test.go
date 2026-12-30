@@ -162,12 +162,12 @@ func TestHTTPSProxyTrustAndHostname(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { writeTunnel(t, w) }))
 	defer server.Close()
 	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
-	roots, err := proxyRoots(certificate)
+	roots, err := ProxyRoots(certificate)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, pem := range [][]byte{{}, []byte("invalid cert material")} {
-		if roots, err := proxyRoots(pem); roots != nil || err == nil || strings.Contains(err.Error(), string(pem)) && len(pem) > 0 {
+		if roots, err := ProxyRoots(pem); roots != nil || err == nil || strings.Contains(err.Error(), string(pem)) && len(pem) > 0 {
 			t.Fatal("configured invalid trust must fail without falling back or disclosing the bundle")
 		}
 	}

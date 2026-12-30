@@ -172,9 +172,33 @@ func TestArchiveChangingInputAndCancellation(t *testing.T) {
 	}
 }
 
+func TestArchiveSourceAndSinkErrors(t *testing.T) {
+	var output, warnings bytes.Buffer
+	input := archiveTestReader(func(p []byte) (int, error) {
+		return copy(p, "abc"), syscall.EIO
+	})
+	if err := writeArchiveFile(t.Context(), &output, input, 6, "unreadable", &warnings); err != nil {
+		t.Fatal(err)
+	}
+	if output.String() != "abc\x00\x00\x00" || !strings.Contains(warnings.String(), "read failed") {
+		t.Fatalf("expected a padded entry and read warning, got %q and %q", output.String(), warnings.String())
+	}
+
+	sink := archiveTestWriter(func(p []byte) (int, error) {
+		return len(p), syscall.EIO
+	})
+	if err := writeArchiveFile(t.Context(), sink, input, 3, "unwritable", io.Discard); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("expected a fatal archive write error, got %v", err)
+	}
+}
+
 type archiveTestReader func([]byte) (int, error)
 
 func (read archiveTestReader) Read(p []byte) (int, error) { return read(p) }
+
+type archiveTestWriter func([]byte) (int, error)
+
+func (write archiveTestWriter) Write(p []byte) (int, error) { return write(p) }
 
 type failAfterGzipHeader struct {
 	written bool

@@ -69,9 +69,9 @@ func (c connector) connect(ctx context.Context, cfg Config) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	roots, err := proxyRoots(cfg.ProxyCAPEM)
+	roots, err := ProxyRoots(cfg.ProxyCAPEM)
 	if err != nil {
-		return nil, err
+		return nil, operationError("proxy trust", err)
 	}
 
 	var conn net.Conn

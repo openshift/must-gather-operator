@@ -13,11 +13,12 @@
 ## Invariants
 
 - The controller and uploader use the same Go SFTP transport. Both honor proxy exclusions, verified HTTPS CONNECT, and Basic or policy-permitted Digest authentication. Preflight reads configured trust from the effective ConfigMap. The uploader reads the mounted bundle with `--trusted-ca-bundle`. System roots apply when a bundle is unconfigured.
-- SFTP Jobs with configured trust wait for an injection-managed bundle to become available, including direct and `NO_PROXY` routes. Preflight and upload use the effective bundle in the MustGather namespace.
+- All Jobs with configured trust wait for an injection-managed bundle to become available. An unusable configured bundle fails pre-Job validation. SFTP preflight and upload use the effective bundle in the MustGather namespace.
 - The configured target defaults to `sftp.access.redhat.com`. Both callers preserve the existing SSH host-key policy (`InsecureIgnoreHostKey`).
 - Preflight retries at most `MaxSFTPValidationRetries` (3) and only on deadline or network timeout. Cancellation stops preflight without a terminal status. Credentials stay out of command lines and logs, and CR failures retain their sanitized status.
 - The command invokes obfuscation as a child process and saves its output to the workspace and cleaned archive tree. Obfuscation-only with all SFTP credentials absent finishes locally.
 - The local tar.gz is finalized before upload. Every byte must be acknowledged and the remote file must close successfully before the command reports success and deletes the local archive. A transfer failure retains the finalized archive for the lifetime of the workspace.
+- Source reads that fail after an entry header is written produce a warning and zero padding for the unread bytes, matching GNU tar. Cancellation, archive writes, and finalization errors abort the archive.
 - Internal Red Hat users prefix the remote path with `${username}/`; external users do not.
 - Controller tests replace `sftpDialFunc`. Transport tests use the internal connector’s dial and SSH handshake functions to exercise setup and cleanup.
 - The Job network policy uses the same target normalization and proxy environment settings as the Go transport. It grants the configured SFTP port (default 22) and nonempty HTTP/HTTPS proxy ports (scheme defaults 3128/3129). It deduplicates ports and permits the configured proxy ports even when there is no SFTP target or `NO_PROXY` bypasses a proxy.
@@ -31,7 +32,7 @@
 
 ## Upgrade guidance
 
-Older operator versions copied only ConfigMap `data` across namespaces. When the source stored the bundle in `binaryData`, an existing copy can lack `ca-bundle.crt`. For a static ConfigMap, inspect the effective ConfigMap named by `--trusted-ca-configmap` in the MustGather namespace. If its bundle is missing, have the cluster administrator add the verified PEM to `data.ca-bundle.crt` or `binaryData.ca-bundle.crt`. Submit a new MustGather if the previous request already completed with a failure. Injection-managed ConfigMaps get their bundle through CA injection.
+Older operator versions copied only ConfigMap `data` across namespaces. When the source stored the bundle in `binaryData`, an existing copy can lack `ca-bundle.crt`. Before upgrading, inspect each effective static ConfigMap named by `--trusted-ca-configmap` in MustGather namespaces. If its bundle is missing, have the cluster administrator add the verified PEM to `data.ca-bundle.crt` or `binaryData.ca-bundle.crt`. Submit a new MustGather if the previous request already completed with a failure. Injection-managed ConfigMaps get their bundle through CA injection.
 
 ## Trade-offs
 

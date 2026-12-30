@@ -70,32 +70,30 @@ Metrics: built-in metrics DISABLED (BindAddress: "0"), custom OSD metrics on :80
 ```text
 Reconcile(req)
   │
-  ├─ Fetch MustGather CR (NotFound → done)
+  ├─ Fetch MustGather CR from the API (NotFound → done)
   │
   ├─ DeletionTimestamp set?
   │   YES → cleanupMustGatherResources() (unless RetainResources)
   │        → remove finalizer → Update CR → done
   │
+  ├─ Completed? → finish pending cleanup → done
   ├─ Missing finalizer? → add it → Update CR → done (requeue via update event)
   │
   ├─ SA guard: reject operator's own SA in operator namespace → validation failure
   │
-  ├─ Trusted CA ConfigMap → ensureTrustedCAConfigMap() (copy to CR namespace)
   │
   ├─ Lookup Job (same name as CR)
   │   │
   │   ├─ NotFound → CREATE PATH:
+  │   │   ├─ Prepare and validate configured CA bundle (requeue while pending)
   │   │   ├─ Build Job template (getJobFromInstance)
   │   │   ├─ Validate ServiceAccount exists
   │   │   ├─ Validate SFTP secret (username/password fields, connectivity test)
-  │   │   ├─ CreateResourceIfNotExists(Job)
-  │   │   └─ MetricMustGatherTotal.Inc()
+  │   │   └─ Create Job and count successful creation
   │   │
   │   └─ Found → STATUS PATH:
-  │       ├─ Active > 0     → log "still running", update status
-  │       ├─ Succeeded > 0  → handleJobCompletion("Completed")
-  │       └─ Failed > backoffLimit → MetricMustGatherErrors.Inc()
-  │                                → handleJobCompletion("Failed")
+  │       ├─ Active or awaiting a terminal condition → update status
+  │       └─ Terminal → persist completion, record any failure, and clean up
   │
   └─ ManageSuccess() → set ReconcileSuccess condition
 ```
@@ -159,7 +157,8 @@ The command runs optional obfuscation, finalizes a local tar.gz, and uploads thr
 | Metric | Type | Trigger |
 |---|---|---|
 | `must_gather_operator_must_gather_total` | Counter | Job created successfully |
-| `must_gather_operator_must_gather_errors` | Counter | Job failed (exceeded backoffLimit) |
+| `must_gather_operator_must_gather_errors` | Counter | Persisted terminal MustGather failure |
+| `must_gather_operator_must_gather_validation_errors` | Counter | Persisted terminal pre-Job validation failure |
 
 Served via OSD custom metrics on `:8080/metrics`. Controller-runtime built-in metrics are disabled.
 
@@ -247,9 +246,7 @@ return nil, fmt.Errorf("%w: %v", errImageValidation, err)
 
 ### Validation Failures (Terminal)
 
-`setValidationFailureStatus` sets `Status=Failed`, `Completed=true`, emits `ReconcileError` condition with `Reason: "ValidationFailed"`, and returns `(Result{}, nil)` (no requeue). Validation type constants live in `constant.go`: `ValidationServiceAccount`, `ValidationSFTPCredentials`, `ValidationImageStream`.
-
-When `Status().Update()` fails after validation, fall through to `ManageError` for retry.
+`setValidationFailureStatus` persists `Status=Failed`, `Completed=true`, and `ReconcileError` with reason `PreflightValidationFailed`. Terminal Job failures use `JobFailed`. A failed status write requeues before any terminal warning or counter is recorded.
 
 ### Logging Conventions
 
@@ -258,8 +255,8 @@ Request-scoped logger: `reqLogger := log.WithValues("Request.Namespace", ..., "R
 ### Metrics Increment Rules
 
 - `MetricMustGatherTotal`: Increment once when Job is created (not on retries/requeues)
-- `MetricMustGatherErrors`: Increment once when Job's `Status.Failed > backoffLimit` (not for validation failures or transient errors)
-- Never increment counters inside retry loops
+- `MetricMustGatherErrors` counts each persisted terminal failure once.
+- `MetricMustGatherValidationErrors` counts the pre-Job subset of terminal failures.
 
 ## Security Considerations
 
@@ -301,7 +298,7 @@ Do not call `ManageError` for transient errors — it writes a status condition 
 
 - **No resource requests/limits**: Deliberate omission — must-gather collection is memory-intensive and varies by cluster size
 - **No `ActiveDeadlineSeconds`**: Timeout enforcement at shell level via `timeout %v` in gather command
-- **`BackoffLimit=3`**: Controller checks `Status.Failed > backoffLimit` for terminal failure detection. Update both template and controller if changed
+- **`BackoffLimit=3`**: The failed count is compared with the backoff limit as a fallback for an inactive Job with no applicable condition.
 
 ### Controller Manager Settings
 

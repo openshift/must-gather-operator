@@ -79,7 +79,11 @@ type MustGatherReconciler struct {
 	OperatorServiceAccountName string
 }
 
-const mustGatherFinalizer = "finalizer.mustgathers.operator.openshift.io"
+const (
+	mustGatherFinalizer       = "finalizer.mustgathers.operator.openshift.io"
+	preflightValidationFailed = "PreflightValidationFailed"
+	jobFailed                 = "JobFailed"
+)
 
 var errImageValidation = goerror.New("image validation failed")
 
@@ -114,9 +118,13 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 	reqLogger := log.WithValues("Request.Namespace", request.Namespace, "Request.Name", request.Name)
 	reqLogger.Info("Reconciling MustGather")
 
-	// Fetch the MustGather instance
+	// The Job cache can reflect cleanup before the MustGather cache sees completion.
+	reader := r.GetAPIReader()
+	if reader == nil {
+		reader = r.GetClient()
+	}
 	instance := &mustgatherv1.MustGather{}
-	err := r.GetClient().Get(ctx, request.NamespacedName, instance)
+	err := reader.Get(ctx, request.NamespacedName, instance)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			// Request object not found, could have been deleted after reconcile request.
@@ -161,27 +169,11 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		return reconcile.Result{}, nil
 	}
 
-	// Record the generation this reconcile observed.
 	setObservedGeneration(instance)
 
-	// Completed requests may need another cleanup attempt, but must never run
-	// another collection when an owned resource event arrives after Job deletion.
-	//
-	// Example timeline (retainResourcesOnCompletion=false):
-	//  1) Job Succeeded → status.completed=true, status update persisted.
-	//  2) cleanupMustGatherResources deletes the Job (and upload NP).
-	//  3) Job delete enqueues the MustGather again via Owns(Job).
-	//  4) This branch runs cleanup again if anything remains, then returns
-	//     without recreating the Job or re-applying gather policies.
-	// With retain=true, step 2/4 skip explicit cleanup; owner GC still applies
-	// when the CR itself is deleted.
-	if instance.Status != nil && ptr.Deref(instance.Status.Completed, false) {
-		if !ptr.Deref(instance.Spec.RetainResourcesOnCompletion, false) {
-			if err := r.cleanupMustGatherResources(ctx, reqLogger, instance); err != nil {
-				return r.ManageError(ctx, instance, err)
-			}
-		}
-		return reconcile.Result{}, nil
+	// Resource events can retry cleanup of a completed CR.
+	if ptr.Deref(instance.Status.Completed, false) {
+		return r.cleanupCompletedMustGather(ctx, reqLogger, instance)
 	}
 
 	// Add finalizer for this CR
@@ -200,33 +192,36 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		return r.setValidationFailureStatus(ctx, reqLogger, instance, ValidationServiceAccount, validationErr)
 	}
 
-	// perform CA config map copy, iff set in caller
-	if r.TrustedCAConfigMap != "" {
-		if err := r.ensureTrustedCAConfigMap(ctx, reqLogger, instance); err != nil {
-			if hasSFTPUpload(*instance) {
-				if errors.IsNotFound(err) {
-					return reconcile.Result{RequeueAfter: sftpDependencyRetryDelay}, nil
-				}
-				return reconcile.Result{}, err
-			}
-			reqLogger.Error(err, "failed to ensure trustedCA ConfigMap exists")
-			return r.ManageError(ctx, instance, err)
+	existingJob := &batchv1.Job{}
+	err = r.GetClient().Get(ctx, types.NamespacedName{
+		Name:      instance.Name,
+		Namespace: instance.Namespace,
+	}, existingJob)
+
+	jobMissing := errors.IsNotFound(err)
+	if err != nil && !jobMissing {
+		reqLogger.Error(err, "unable to look up", "job", client.ObjectKeyFromObject(instance))
+		return r.ManageError(ctx, instance, err)
+	}
+
+	var bundle []byte
+	if jobMissing {
+		var ready bool
+		bundle, ready, err = r.trustedCAForJob(ctx, reqLogger, instance)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		if !ready {
+			reqLogger.V(4).Info("Waiting for configured trusted CA bundle")
+			return reconcile.Result{RequeueAfter: trustedCARequeueDelay}, nil
+		}
+		if _, err := sftptransport.ProxyRoots(bundle); err != nil {
+			reqLogger.Error(err, "Trusted CA validation failed")
+			return r.setValidationFailureStatus(ctx, reqLogger, instance, "trusted CA", err)
 		}
 	}
 
-	if cmName := getObfuscateConfigMapRefName(instance.Spec.Obfuscate); cmName != "" {
-		cm := &corev1.ConfigMap{}
-		if err := r.GetClient().Get(ctx, types.NamespacedName{
-			Name: cmName, Namespace: instance.Namespace,
-		}, cm); err != nil {
-			reqLogger.Error(err, "obfuscation ConfigMap not found", "configMapName", cmName, "namespace", instance.Namespace)
-			return r.ManageError(ctx, instance, fmt.Errorf("obfuscation ConfigMap %q not found in namespace %q: %w", cmName, instance.Namespace, err))
-		}
-	}
-
-	// Network policies are reconciled on every pass, not only before the Job is
-	// created, so that a policy deleted or edited while the gather pods run is
-	// repaired rather than left missing for the rest of the collection.
+	// Install policies before a new Job and repair drift for existing Jobs.
 	if err := r.reconcileNetworkPolicies(ctx, instance); err != nil {
 		if goerror.Is(err, errSFTPPolicyInput) {
 			return r.setValidationFailureStatus(ctx, reqLogger, instance, ProtocolSFTP, err)
@@ -234,22 +229,17 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		return r.ManageError(ctx, instance, err)
 	}
 
-	existingJob := &batchv1.Job{}
-	err = r.GetClient().Get(ctx, types.NamespacedName{
-		Name:      instance.Name,
-		Namespace: instance.Namespace,
-	}, existingJob)
-
-	if err != nil {
-		if !errors.IsNotFound(err) {
-			reqLogger.Error(err, "unable to look up", "job", types.NamespacedName{
-				Name:      instance.Name,
-				Namespace: instance.Namespace,
-			})
-			return r.ManageError(ctx, instance, err)
+	if jobMissing {
+		if cmName := getObfuscateConfigMapRefName(instance.Spec.Obfuscate); cmName != "" {
+			cm := &corev1.ConfigMap{}
+			if err := r.GetClient().Get(ctx, types.NamespacedName{
+				Name: cmName, Namespace: instance.Namespace,
+			}, cm); err != nil {
+				reqLogger.Error(err, "obfuscation ConfigMap not found", "configMapName", cmName, "namespace", instance.Namespace)
+				return r.ManageError(ctx, instance, fmt.Errorf("obfuscation ConfigMap %q not found in namespace %q: %w", cmName, instance.Namespace, err))
+			}
 		}
 
-		// Job not found — build the template and validate before creating
 		job, err := r.getJobFromInstance(ctx, reqLogger, instance)
 		if err != nil {
 			if goerror.Is(err, errImageValidation) {
@@ -297,23 +287,11 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			// including a clear when no policy was used. Reconciles that find
 			// the Job already present do not reach here, so they keep the
 			// revision recorded for that Job.
-			if instance.Status == nil {
-				instance.Status = &mustgatherv1.MustGatherStatus{}
-			}
 			instance.Status.InheritsPolicy = inheritedPolicyFrom(policy)
 			effectiveHost := effectiveSFTPHost(instance.Spec.UploadTarget.SFTP)
 			if allowlistErr := validateSFTPHostAllowlist(policy, effectiveHost); allowlistErr != nil {
 				reqLogger.Error(allowlistErr, "SFTP host allowlist validation failed", "host", effectiveHost)
 				return r.setValidationFailureStatus(ctx, reqLogger, instance, ValidationSFTPHostAllowlist, allowlistErr)
-			}
-
-			bundle, ready, err := r.sftpCAForPreflight(ctx, reqLogger, instance.Namespace)
-			if err != nil {
-				return reconcile.Result{}, err
-			}
-			if !ready {
-				reqLogger.V(4).Info("Waiting for configured SFTP trusted CA bundle")
-				return reconcile.Result{RequeueAfter: sftpDependencyRetryDelay}, nil
 			}
 
 			secretName := instance.Spec.UploadTarget.SFTP.CaseManagementAccountSecretRef.Name
@@ -360,6 +338,9 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			}
 			if validationErr != nil {
 				reqLogger.Error(validationErr, "SFTP credential validation failed")
+				if goerror.Is(validationErr, sftptransport.ErrInvalidProxyURL) {
+					return r.setValidationFailureStatus(ctx, reqLogger, instance, "proxy settings", sftptransport.ErrInvalidProxyURL)
+				}
 				return r.setValidationFailureStatus(ctx, reqLogger, instance, ProtocolSFTP, goerror.New(sftpValidationFailedUserMessage))
 			}
 
@@ -369,7 +350,13 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 		if err := controllerutil.SetControllerReference(instance, job, r.GetScheme()); err != nil {
 			return r.ManageError(ctx, instance, fmt.Errorf("set must-gather Job owner: %w", err))
 		}
-		if err := r.GetClient().Create(ctx, job); err != nil && !errors.IsAlreadyExists(err) {
+		switch err := r.GetClient().Create(ctx, job); {
+		case err == nil:
+			localmetrics.MetricMustGatherTotal.Inc()
+		case errors.IsAlreadyExists(err):
+			// Re-read the Job before writing a policy snapshot for a Job we did not create.
+			return reconcile.Result{RequeueAfter: time.Second}, nil
+		default:
 			// The Job environment and admission errors can contain proxy credentials.
 			createErr := goerror.New("unable to create must-gather Job")
 			var apiStatus errors.APIStatus
@@ -380,39 +367,21 @@ func (r *MustGatherReconciler) Reconcile(ctx context.Context, request reconcile.
 			reqLogger.Error(createErr, "Job creation failed", "job", job.Name, "apiStatusCode", statusCode)
 			return r.ManageError(ctx, instance, createErr)
 		}
-		// Increment prometheus metrics for must gather total
-		localmetrics.MetricMustGatherTotal.Inc()
 		return r.ManageSuccess(ctx, instance)
 	}
 
-	// Check status of job and update any metric counts
-	if existingJob.Status.Active > 0 {
-		reqLogger.Info("mustgather Job pods are still running")
-	} else {
-		// if the job has been marked as Succeeded or Failed but instance has no DeletionTimestamp,
-		// requeue instance to handle resource clean-up (delete secret, job, and MustGather)
-		if existingJob.Status.Succeeded > 0 {
-			reqLogger.Info("mustgather Job pods succeeded")
-			return r.handleJobCompletion(ctx, reqLogger, instance, "Completed", "MustGather Job pods succeeded")
-		}
-		backoffLimit := int32(0)
-		if existingJob.Spec.BackoffLimit != nil {
-			backoffLimit = *existingJob.Spec.BackoffLimit
-		}
-		if existingJob.Status.Failed > backoffLimit {
-			reqLogger.Info("MustGather Job pods failed")
-			localmetrics.MetricMustGatherErrors.Inc()
-			reason := r.buildJobFailureReason(ctx, reqLogger, existingJob)
-			return r.handleJobCompletion(ctx, reqLogger, instance, "Failed", reason)
-		}
+	switch terminalJobCondition(existingJob) {
+	case batchv1.JobComplete:
+		reqLogger.Info("MustGather Job pods succeeded")
+		return r.completeMustGather(ctx, reqLogger, instance, "", "MustGather Job pods succeeded")
+	case batchv1.JobFailed:
+		reqLogger.Info("MustGather Job pods failed")
+		reason := r.buildJobFailureReason(ctx, reqLogger, existingJob)
+		return r.completeMustGather(ctx, reqLogger, instance, jobFailed, reason)
 	}
 
-	// if we get here it means that either
-	// 1. the mustgather instance was updated, which we don't support and we are going to ignore
-	// 2. the job was updated, probably the status piece. we should the update the status of the instance, not supported yet.
-
-	return r.updateStatus(ctx, instance, existingJob)
-
+	instance.Status.Completed = ptr.To(false)
+	return r.ManageSuccess(ctx, instance)
 }
 
 // setObservedGeneration records metadata.generation of the MustGather being
@@ -424,23 +393,43 @@ func setObservedGeneration(instance *mustgatherv1.MustGather) {
 	instance.Status.ObservedGeneration = ptr.To(instance.GetGeneration())
 }
 
-func (r *MustGatherReconciler) handleJobCompletion(ctx context.Context, reqLogger logr.Logger, instance *mustgatherv1.MustGather, status string, reason string) (reconcile.Result, error) {
-	setObservedGeneration(instance)
-	instance.Status.Status = ptr.To(status)
-	instance.Status.Completed = ptr.To(true)
-	instance.Status.Reason = ptr.To(reason)
-	err := r.GetClient().Status().Update(ctx, instance)
-	if err != nil {
-		reqLogger.Error(err, "unable to update instance", "instance", instance.Name)
-		return r.ManageError(ctx, instance, err)
+func terminalJobCondition(job *batchv1.Job) batchv1.JobConditionType {
+	if job.Status.Active > 0 {
+		return ""
 	}
-
-	if instance.Spec.RetainResourcesOnCompletion == nil || !*instance.Spec.RetainResourcesOnCompletion {
-		err := r.cleanupMustGatherResources(ctx, reqLogger, instance)
-		if err != nil {
-			reqLogger.Error(err, "failed to cleanup MustGather resources")
-			return r.ManageError(ctx, instance, err)
+	hasOutcomeCondition := false
+	for _, condition := range job.Status.Conditions {
+		switch condition.Type {
+		case batchv1.JobComplete, batchv1.JobFailed, batchv1.JobFailureTarget:
+			hasOutcomeCondition = true
+			if condition.Type != batchv1.JobFailureTarget && condition.Status == corev1.ConditionTrue {
+				return condition.Type
+			}
 		}
+	}
+	if hasOutcomeCondition {
+		return ""
+	}
+	if job.Status.Succeeded > 0 {
+		return batchv1.JobComplete
+	}
+	if job.Status.Failed > ptr.Deref(job.Spec.BackoffLimit, 0) {
+		return batchv1.JobFailed
+	}
+	return ""
+}
+
+func (r *MustGatherReconciler) cleanupCompletedMustGather(ctx context.Context, reqLogger logr.Logger, instance *mustgatherv1.MustGather) (reconcile.Result, error) {
+	if ptr.Deref(instance.Spec.RetainResourcesOnCompletion, false) {
+		return reconcile.Result{}, nil
+	}
+	if err := r.cleanupMustGatherResources(ctx, reqLogger, instance); err != nil {
+		err = fmt.Errorf("cleanup completed MustGather: %w", err)
+		if ptr.Deref(instance.Status.Status, "") == "Failed" {
+			// Keep the recorded terminal failure available while cleanup retries.
+			return reconcile.Result{}, err
+		}
+		return r.ManageError(ctx, instance, err)
 	}
 	return reconcile.Result{}, nil
 }
@@ -490,17 +479,8 @@ func (r *MustGatherReconciler) buildJobFailureReason(ctx context.Context, reqLog
 	return fallback
 }
 
-func (r *MustGatherReconciler) updateStatus(ctx context.Context, instance *mustgatherv1.MustGather, job *batchv1.Job) (reconcile.Result, error) {
-	setObservedGeneration(instance)
-	instance.Status.Completed = ptr.To(!job.Status.CompletionTime.IsZero())
-
-	return r.ManageSuccess(ctx, instance)
-}
-
-// setValidationFailureStatus updates the MustGather status to indicate a validation failure.
-// It sets the status to Failed, marks it as completed, updates the reason with the validation type, and sets the timestamp.
-// validationType should describe what kind of validation failed (e.g., "SFTP", "Service Account", "Secret").
-// Callers must pass a user-safe validationErr: network-level details in SFTP connection
+// setValidationFailureStatus records a terminal preflight error. Callers must pass a
+// user-safe validationErr because network-level details in SFTP connection
 // failures are a reachability oracle and must not be written to status or events.
 func (r *MustGatherReconciler) setValidationFailureStatus(
 	ctx context.Context,
@@ -509,31 +489,41 @@ func (r *MustGatherReconciler) setValidationFailureStatus(
 	validationType string,
 	validationErr error,
 ) (reconcile.Result, error) {
-	errorMessage := fmt.Sprintf("%s validation failed: %v", validationType, validationErr)
+	message := fmt.Sprintf("%s validation failed: %v", validationType, validationErr)
+	return r.completeMustGather(ctx, reqLogger, instance, preflightValidationFailed, message)
+}
 
+func (r *MustGatherReconciler) completeMustGather(ctx context.Context, reqLogger logr.Logger, instance *mustgatherv1.MustGather, failureReason, message string) (reconcile.Result, error) {
 	setObservedGeneration(instance)
-	instance.Status.Status = ptr.To("Failed")
+	instance.Status.Status = ptr.To("Completed")
 	instance.Status.Completed = ptr.To(true)
-	instance.Status.Reason = ptr.To(errorMessage)
+	instance.Status.Reason = ptr.To(message)
 	now := metav1.Now()
 	instance.Status.LastUpdate = &now
 
-	apimeta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
-		Type:               "ReconcileError",
-		Status:             metav1.ConditionTrue,
-		Reason:             "ValidationFailed",
-		Message:            errorMessage,
-		ObservedGeneration: instance.GetGeneration(),
-	})
-
-	// Record a warning event for the validation failure
-	r.GetRecorder().Event(instance, "Warning", "ProcessingError", errorMessage)
-
-	if statusErr := r.GetClient().Status().Update(ctx, instance); statusErr != nil {
-		reqLogger.Error(statusErr, "failed to update status after validation error")
-		return r.ManageError(ctx, instance, statusErr)
+	if failureReason != "" {
+		instance.Status.Status = ptr.To("Failed")
+		apimeta.SetStatusCondition(&instance.Status.Conditions, metav1.Condition{
+			Type:               "ReconcileError",
+			Status:             metav1.ConditionTrue,
+			Reason:             failureReason,
+			Message:            message,
+			ObservedGeneration: instance.GetGeneration(),
+		})
 	}
-	return reconcile.Result{}, nil
+
+	if err := r.GetClient().Status().Update(ctx, instance); err != nil {
+		return reconcile.Result{}, fmt.Errorf("persist completed MustGather status: %w", err)
+	}
+	if failureReason != "" {
+		localmetrics.MetricMustGatherErrors.Inc()
+		r.GetRecorder().Event(instance, corev1.EventTypeWarning, "ProcessingError", message)
+		if failureReason == preflightValidationFailed {
+			localmetrics.MetricMustGatherValidationErrors.Inc()
+			return reconcile.Result{}, nil
+		}
+	}
+	return r.cleanupCompletedMustGather(ctx, reqLogger, instance)
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -721,18 +711,29 @@ func (r *MustGatherReconciler) getMustGatherImage(ctx context.Context, instance 
 	return image, nil
 }
 
-// cleanupMustGatherResources cleans up the secret, job, and pods associated with a MustGather instance
+// cleanupMustGatherResources removes resources owned by the MustGather.
 func (r *MustGatherReconciler) cleanupMustGatherResources(ctx context.Context, reqLogger logr.Logger, instance *mustgatherv1.MustGather) error {
 	reqLogger.Info("cleaning up resources")
 	// Policy cleanup must also run when the Job is already gone or foreign.
 	if err := r.cleanupUploadNetworkPolicy(ctx, instance); err != nil {
 		return err
 	}
-	var err error
+	if err := r.cleanupJob(ctx, reqLogger, instance); err != nil {
+		return err
+	}
+	if r.TrustedCAConfigMap != "" {
+		if err := r.cleanupTrustedCAConfigMap(ctx, reqLogger, instance); err != nil {
+			return err
+		}
+	}
+	reqLogger.V(4).Info("successfully cleaned up mustgather resources")
+	return nil
+}
 
+func (r *MustGatherReconciler) cleanupJob(ctx context.Context, reqLogger logr.Logger, instance *mustgatherv1.MustGather) error {
 	// delete job from instance namespace
 	tmpJob := &batchv1.Job{}
-	err = r.GetClient().Get(ctx, types.NamespacedName{
+	err := r.GetClient().Get(ctx, types.NamespacedName{
 		Namespace: instance.Namespace,
 		Name:      instance.Name,
 	}, tmpJob)
@@ -743,7 +744,6 @@ func (r *MustGatherReconciler) cleanupMustGatherResources(ctx context.Context, r
 			return err
 		}
 		reqLogger.Info("job not found", "job", instance.Name)
-		reqLogger.V(4).Info("successfully cleaned up mustgather resources")
 		return nil
 	}
 
@@ -785,21 +785,11 @@ func (r *MustGatherReconciler) cleanupMustGatherResources(ctx context.Context, r
 	reqLogger.Info("deleted pods for job", "job", tmpJob.Name)
 
 	// finally delete job
-	err = r.GetClient().Delete(ctx, tmpJob)
-	if err != nil {
+	if err := client.IgnoreNotFound(r.GetClient().Delete(ctx, tmpJob, client.Preconditions{UID: &tmpJob.UID})); err != nil {
 		reqLogger.Error(err, "failed to delete job", "job", tmpJob.Name)
 		return err
 	}
 	reqLogger.Info("deleted job", "job", tmpJob.Name)
-
-	if r.TrustedCAConfigMap != "" {
-		if err := r.cleanupTrustedCAConfigMap(ctx, reqLogger, instance); err != nil {
-			reqLogger.Error(err, "failed to cleanup trustedCA ConfigMap")
-			return err
-		}
-	}
-
-	reqLogger.V(4).Info("successfully cleaned up mustgather resources")
 	return nil
 }
 
@@ -827,6 +817,12 @@ func (r *MustGatherReconciler) ensureTrustedCAConfigMap(ctx context.Context, req
 	}
 
 	existingConfigMap := &corev1.ConfigMap{}
+	owner := metav1.OwnerReference{
+		APIVersion: mustgatherv1.GroupVersion.String(),
+		Kind:       "MustGather",
+		Name:       instance.Name,
+		UID:        instance.UID,
+	}
 	err = r.GetClient().Get(ctx, types.NamespacedName{
 		Namespace: instance.Namespace,
 		Name:      r.TrustedCAConfigMap,
@@ -840,17 +836,10 @@ func (r *MustGatherReconciler) ensureTrustedCAConfigMap(ctx context.Context, req
 		// config map doesn't exist, create it with ownerReference
 		newConfigMap := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      r.TrustedCAConfigMap,
-				Namespace: instance.Namespace,
-				Labels:    sourceConfigMap.Labels,
-				OwnerReferences: []metav1.OwnerReference{
-					{
-						APIVersion: instance.APIVersion,
-						Kind:       instance.Kind,
-						Name:       instance.Name,
-						UID:        instance.UID,
-					},
-				},
+				Name:            r.TrustedCAConfigMap,
+				Namespace:       instance.Namespace,
+				Labels:          sourceConfigMap.Labels,
+				OwnerReferences: []metav1.OwnerReference{owner},
 			},
 			Data:       sourceConfigMap.Data,
 			BinaryData: sourceConfigMap.BinaryData,
@@ -876,12 +865,7 @@ func (r *MustGatherReconciler) ensureTrustedCAConfigMap(ctx context.Context, req
 
 	// add ownerReference and update config map
 	if !ownerRefExists {
-		existingConfigMap.OwnerReferences = append(existingConfigMap.OwnerReferences, metav1.OwnerReference{
-			APIVersion: instance.APIVersion,
-			Kind:       instance.Kind,
-			Name:       instance.Name,
-			UID:        instance.UID,
-		})
+		existingConfigMap.OwnerReferences = append(existingConfigMap.OwnerReferences, owner)
 
 		err = r.GetClient().Update(ctx, existingConfigMap)
 		if err != nil {
@@ -894,15 +878,20 @@ func (r *MustGatherReconciler) ensureTrustedCAConfigMap(ctx context.Context, req
 	return nil
 }
 
-// sftpCAForPreflight reads the effective ConfigMap that the upload Pod mounts.
-// A nil bundle selects system roots. A configured static empty bundle reaches
-// the transport as a non-nil slice and fails its trust check before dialing.
-func (r *MustGatherReconciler) sftpCAForPreflight(ctx context.Context, reqLogger logr.Logger, namespace string) ([]byte, bool, error) {
+// trustedCAForJob prepares the effective ConfigMap mounted by the Job.
+// A nil bundle selects system roots when ready. An empty configured bundle is non-nil.
+func (r *MustGatherReconciler) trustedCAForJob(ctx context.Context, reqLogger logr.Logger, instance *mustgatherv1.MustGather) ([]byte, bool, error) {
 	if r.TrustedCAConfigMap == "" {
 		return nil, true, nil
 	}
+	if err := r.ensureTrustedCAConfigMap(ctx, reqLogger, instance); err != nil {
+		if errors.IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
 	cm := &corev1.ConfigMap{}
-	if err := r.GetClient().Get(ctx, types.NamespacedName{Namespace: namespace, Name: r.TrustedCAConfigMap}, cm); err != nil {
+	if err := r.GetClient().Get(ctx, types.NamespacedName{Namespace: instance.Namespace, Name: r.TrustedCAConfigMap}, cm); err != nil {
 		if errors.IsNotFound(err) {
 			return nil, false, nil
 		}
@@ -917,7 +906,7 @@ func (r *MustGatherReconciler) sftpCAForPreflight(ctx context.Context, reqLogger
 		return nil, false, nil
 	}
 	if !hasBinaryBundle && !hasTextBundle {
-		reqLogger.Info("Configured SFTP trusted CA ConfigMap is missing the bundle key. Set the key in this namespace to the verified PEM bundle.",
+		reqLogger.Info("Configured trusted CA ConfigMap is missing the bundle key. Set the key in this namespace to the verified PEM bundle.",
 			"configMapNamespace", cm.Namespace, "configMapName", cm.Name, "key", trustedCABundleKey)
 	}
 	if bundle == nil {
@@ -957,11 +946,14 @@ func (r *MustGatherReconciler) cleanupTrustedCAConfigMap(ctx context.Context, re
 			updatedOwnerRefs = append(updatedOwnerRefs, ownerRef)
 		}
 	}
+	if len(updatedOwnerRefs) == len(existingConfigMap.OwnerReferences) {
+		return nil
+	}
 
 	// If no owner references remain, delete the ConfigMap
 	if len(updatedOwnerRefs) == 0 {
-		err = r.GetClient().Delete(ctx, existingConfigMap)
-		if err != nil {
+		preconditions := client.Preconditions{UID: &existingConfigMap.UID, ResourceVersion: &existingConfigMap.ResourceVersion}
+		if err := client.IgnoreNotFound(r.GetClient().Delete(ctx, existingConfigMap, preconditions)); err != nil {
 			return fmt.Errorf("failed to delete trustedCA ConfigMap: %w", err)
 		}
 

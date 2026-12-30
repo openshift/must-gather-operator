@@ -478,7 +478,7 @@ func TestPolicyInputErrorStatus(t *testing.T) {
 				t.Fatal("not terminal Failed/Completed")
 			}
 			condition := apimeta.FindStatusCondition(updated.Status.Conditions, "ReconcileError")
-			if condition == nil || condition.Reason != "ValidationFailed" || !strings.Contains(condition.Message, "invalid SFTP destination") {
+			if condition == nil || condition.Reason != preflightValidationFailed || !strings.Contains(condition.Message, "invalid SFTP destination") {
 				t.Fatal("missing validation condition")
 			}
 			select {

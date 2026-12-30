@@ -122,7 +122,7 @@ Implements `ConditionsAware` interface via `GetConditions()`/`SetConditions()` (
 
 Status subresource enabled via `+kubebuilder:subresource:status`. `Completed` is non-pointer, always serialized (`json:"completed"` without `omitempty`). Conditions use `patchStrategy:"merge"` with `patchMergeKey:"type"`. Controller uses `apimeta.SetStatusCondition`. New condition types should follow CamelCase naming.
 
-`observedGeneration` (`*int64`) is the MustGather generation the controller last reconciled. `inheritsPolicy` (`*InheritedPolicy`) embeds `corev1.ObjectReference` and keeps the policy's `observedGeneration` beside it. When an SFTP upload is evaluated against a MustGatherPolicy, the controller records `apiVersion`, `kind`, `name`, `uid`, and `resourceVersion`, and leaves `namespace` and `fieldPath` empty. Both fields are optional on `v1` and `v1alpha1`. `inheritsPolicy` stays unset when no policy applies. The reconciler writes `inheritsPolicy` from that observed object, and stamps `observedGeneration` from `metadata.generation` via `setObservedGeneration` on every status update it makes for a live (non-deleted) CR — once per reconcile right after the deletion branch, and again inside `handleJobCompletion`, `updateStatus`, and `setValidationFailureStatus`. The value is only persisted by whichever status write ends the reconcile; passes that return without a status write (deletion, finalizer add, cleanup-only passes for a completed CR) leave the stored value unchanged. Because spec is immutable, the value only ever reflects the generation the CR was created with, or a later bump from a non-spec change the API server counts.
+`observedGeneration` (`*int64`) is the MustGather generation the controller last reconciled. `inheritsPolicy` (`*InheritedPolicy`) embeds `corev1.ObjectReference` and keeps the policy's `observedGeneration` beside it. When an SFTP upload is evaluated against a MustGatherPolicy, the controller records `apiVersion`, `kind`, `name`, `uid`, and `resourceVersion`, and leaves `namespace` and `fieldPath` empty. Both fields are optional on `v1` and `v1alpha1`. `inheritsPolicy` stays unset when no policy applies. The reconciler writes `inheritsPolicy` from that observed object. It sets `observedGeneration` from `metadata.generation` when reconciling a live CR and again in `completeMustGather` before writing terminal status. The generation is persisted with the next status update. With an immutable spec, it reflects the generation at creation or a later non-spec change counted by the API server.
 
 `MustGatherPolicy` is a separate cluster-scoped singleton (`metadata.name` must be `cluster`) served only as `operator.openshift.io/v1alpha1`. Its spec is `uploadTargets` only (`allowedTypes` plus `sftp.allowedHosts`). It has no status. See `docs/design/mustgather-policy.md`.
 
@@ -132,7 +132,8 @@ Status subresource enabled via `+kubebuilder:subresource:status`. `Completed` is
 |------|--------|----------|
 | `ReconcileSuccess` | `LastReconcileCycleSucceded` | Reconcile completes without error |
 | `ReconcileError` | `LastReconcileCycleFailed` | Reconcile fails |
-| `ReconcileError` | `ValidationFailed` | Validation fails: missing/invalid ServiceAccount, SFTP credential fields, SFTP connectivity, or ImageStream resolution |
+| `ReconcileError` | `PreflightValidationFailed` | Terminal pre-Job failure in ServiceAccount, image, credentials, proxy settings, trusted CA, or SFTP validation |
+| `ReconcileError` | `JobFailed` | Job reaches a terminal failure |
 
 ## CEL Validation Rules
 
@@ -156,7 +157,7 @@ No admission webhooks — validation is CEL rules on the CRD plus controller-sid
 
 1. **Creation**: Controller creates a Job with a gather container (always) and an upload container (when `uploadTarget` is configured or `obfuscate.enabled` is true); credentials are accessed directly via SecretKeyRef from the CR namespace (no secret replication)
 2. **Running**: Job executes gather → upload pipeline; controller monitors via Job status
-3. **Completion**: Status updated, `completed=true`; cleanup runs immediately (Jobs, Pods, trusted CA ConfigMaps) unless `retainResourcesOnCompletion=true`
+3. **Completion**: Status is persisted with `completed=true`. Job completion triggers cleanup of owned Jobs, Pods, and CA ConfigMap references unless `retainResourcesOnCompletion=true`. A later reconcile can finish cleanup.
 4. **Deletion**: Finalizer cleans up Job, Pods, and trusted CA ConfigMap ownerReferences
 
 ## Example: Basic SFTP Upload
@@ -217,7 +218,7 @@ The controller performs runtime validations that CEL cannot express:
 - ImageStream tag lookup and pullability check
 - Rejection of the operator's own ServiceAccount
 
-These set status to `Failed`, `Completed=true`, emit `ReconcileError` with `ValidationFailed` reason. Follow this pattern for new runtime validations.
+Terminal validation sets status to `Failed` with `Completed=true` and records `ReconcileError` with reason `PreflightValidationFailed`.
 
 ## Finalizer Convention
 

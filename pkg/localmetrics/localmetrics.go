@@ -5,21 +5,28 @@ import (
 )
 
 var (
-	// MetricMustGatherTotal must gather total counter
+	// MetricMustGatherTotal counts successfully created MustGather Jobs.
 	MetricMustGatherTotal = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "must_gather_operator_must_gather_total",
-		Help: "Total number of must gathers performed",
+		Help: "Number of MustGather Jobs created successfully",
 	})
 
-	// MetricMustGatherErrors must gather error counter
+	// MetricMustGatherErrors counts persisted terminal MustGather failures.
 	MetricMustGatherErrors = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "must_gather_operator_must_gather_errors",
-		Help: "Number of must gathers with errors",
+		Help: "Number of MustGathers with a persisted terminal failure",
+	})
+
+	// MetricMustGatherValidationErrors counts the pre-Job subset of terminal failures.
+	MetricMustGatherValidationErrors = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "must_gather_operator_must_gather_validation_errors",
+		Help: "Number of MustGathers with a persisted terminal pre-Job validation failure",
 	})
 
 	// MetricsList collector list exported to metrics server
 	MetricsList = []prometheus.Collector{
 		MetricMustGatherTotal,
 		MetricMustGatherErrors,
+		MetricMustGatherValidationErrors,
 	}
 )

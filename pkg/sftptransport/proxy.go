@@ -28,6 +28,9 @@ type ProxySettings struct {
 	NoProxy string
 }
 
+// ErrInvalidProxyURL identifies an invalid selected proxy URL.
+var ErrInvalidProxyURL = errors.New("invalid proxy URL")
+
 // ProxySettingsFromEnv resolves non-empty uppercase values before lowercase
 // values. Both callers can pass os.Getenv or a test fixture providing values.
 func ProxySettingsFromEnv(getenv func(string) string) ProxySettings {
@@ -67,7 +70,7 @@ func (p ProxySettings) resolve(address string) (*url.URL, error) {
 }
 
 func parseProxyURL(raw string) (*url.URL, error) {
-	invalid := operationError("proxy configuration", errors.New("invalid proxy URL"))
+	invalid := operationError("proxy configuration", ErrInvalidProxyURL)
 	if !strings.Contains(raw, "://") {
 		raw = "http://" + raw
 	}
@@ -160,13 +163,14 @@ func hostAddress(host, port string) (string, error) {
 	return net.JoinHostPort(ascii, port), nil
 }
 
-func proxyRoots(pem []byte) (*x509.CertPool, error) {
+// ProxyRoots loads the configured CA bundle. A nil PEM slice selects system roots.
+func ProxyRoots(pem []byte) (*x509.CertPool, error) {
 	if pem == nil {
 		return nil, nil // TLS uses system roots when no bundle was configured.
 	}
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(pem) {
-		return nil, operationError("proxy trust", errors.New("configured CA bundle is empty or unusable"))
+		return nil, errors.New("configured CA bundle is empty or unusable")
 	}
 	return roots, nil
 }

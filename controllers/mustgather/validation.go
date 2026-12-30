@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	sftpTCPDialTimeout       = 5 * time.Second
-	sftpDependencyRetryDelay = 5 * time.Second
-	trustedCAInjectionLabel  = "config.openshift.io/inject-trusted-cabundle"
+	sftpTCPDialTimeout      = 5 * time.Second
+	trustedCARequeueDelay   = 5 * time.Second
+	trustedCAInjectionLabel = "config.openshift.io/inject-trusted-cabundle"
 )
 
 // sftpDialFunc is the preflight connection seam for reconciliation tests.

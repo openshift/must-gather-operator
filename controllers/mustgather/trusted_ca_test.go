@@ -160,10 +160,7 @@ func TestTrustedCAUpgradeFromBinarySource(t *testing.T) {
 			var logs strings.Builder
 			logger := funcr.New(func(_, args string) { logs.WriteString(args) }, funcr.Options{})
 			for range 2 {
-				if err := r.ensureTrustedCAConfigMap(t.Context(), logger, mustGather); err != nil {
-					t.Fatal(err)
-				}
-				bundle, ready, err := r.sftpCAForPreflight(t.Context(), logger, testCRNamespace)
+				bundle, ready, err := r.trustedCAForJob(t.Context(), logger, mustGather)
 				if err != nil || ready != tc.wantReady || string(bundle) != tc.wantBundle || (bundle != nil) != tc.wantReady {
 					t.Fatalf("unexpected effective CA result: has bundle %t, ready %t, err %v", bundle != nil, ready, err)
 				}

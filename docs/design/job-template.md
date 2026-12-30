@@ -24,7 +24,7 @@
   Either signal unblocks the upload wait loop. There is no wait deadline (gather and upload may run for hours). The upload shell requires the success marker (`/must-gather/.gather-success`), then uses `exec` to hand off to `/usr/local/bin/must-gather-operator upload` so signals and exit status reach the native command. Obfuscate-source Jobs invoke that command directly.
 - An SFTP Job with configured CA trust passes `--trusted-ca-bundle=/etc/pki/tls/certs/ca-bundle.crt` from the mounted read-only ConfigMap. The Job passes the uploader command and option as separate arguments.
 - The Pod always sets `ShareProcessNamespace: true` so the upload container can see `/proc/$pid` of the gather wrapper.
-- Job `restartPolicy` is `Never` and `backoffLimit` is `3`. The controller treats `Status.Failed > backoffLimit` as terminal. Changing one without the other breaks failure detection.
+- Job `restartPolicy` is `Never` and `backoffLimit` is `3`. For inactive Jobs without `Complete`, `Failed`, or `FailureTarget` conditions, the fallback treats `Status.Failed > backoffLimit` as terminal.
 - Timeout is enforced in the gather command (`timeout …`) rather than `ActiveDeadlineSeconds`.
 - Jobs prefer infra nodes (`node-role.kubernetes.io/infra`) with a matching NoSchedule toleration so collection does not land on application nodes by default.
 - There are no resource requests or limits on the Job. Must-gather memory use scales with cluster size.

@@ -233,18 +233,28 @@ func writeArchiveFile(ctx context.Context, output io.Writer, input io.Reader, si
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	count, err := io.CopyN(output, archiveContextReader{ctx: ctx, reader: input}, size)
-	if err == io.EOF && count < size {
-		// GNU tar preserves the size in the header if the file shrank,
-		// padding the unavailable bytes with zeros so the next entry is valid.
-		fmt.Fprintf(warnings, "Archive input %q shrank during read. Padding the remaining bytes.\n", name)
-		_, err = io.CopyN(output, archiveContextReader{ctx: ctx, reader: archiveZeros{}}, size-count)
-	}
+	count, err := io.Copy(output, io.LimitReader(archiveContextReader{ctx: ctx, reader: input}, size))
 	if err != nil {
-		return fmt.Errorf("archive input %q: %w", name, err)
+		if _, ok := errors.AsType[archiveReadError](err); !ok || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("archive input %q: %w", name, err)
+		}
+		fmt.Fprintf(warnings, "Archive input %q read failed: %v. Padding the remaining bytes.\n", name, err)
+	} else if count < size {
+		fmt.Fprintf(warnings, "Archive input %q shrank during read. Padding the remaining bytes.\n", name)
+	}
+	if count < size {
+		// GNU tar pads unread bytes to preserve the size in the entry header.
+		padding := archiveContextReader{ctx: ctx, reader: archiveZeros{}}
+		if _, err := io.Copy(output, io.LimitReader(padding, size-count)); err != nil {
+			return fmt.Errorf("pad archive input %q: %w", name, err)
+		}
 	}
 	return ctx.Err()
 }
+
+type archiveReadError struct{ error }
+
+func (e archiveReadError) Unwrap() error { return e.error }
 
 type archiveContextReader struct {
 	ctx    context.Context
@@ -255,7 +265,11 @@ func (r archiveContextReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
 		return 0, err
 	}
-	return r.reader.Read(p)
+	n, err := r.reader.Read(p)
+	if err != nil && err != io.EOF {
+		err = archiveReadError{err}
+	}
+	return n, err
 }
 
 type archiveZeros struct{}

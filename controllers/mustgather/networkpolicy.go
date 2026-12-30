@@ -191,9 +191,8 @@ func (r *MustGatherReconciler) cleanupUploadNetworkPolicy(ctx context.Context, i
 
 // reconcileNetworkPolicies brings the namespace baseline policy and this
 // request's upload policy to their desired state from the operator's proxy
-// environment. It runs on every reconcile, before the Job is looked up, so a
-// policy deleted or edited mid-collection is repaired rather than left missing
-// for the rest of the collection.
+// environment. It runs before a new Job is created and repairs policies that
+// are deleted or edited while an existing Job runs.
 func (r *MustGatherReconciler) reconcileNetworkPolicies(ctx context.Context, instance *mustgatherv1.MustGather) error {
 	proxy := sftptransport.ProxySettingsFromEnv(os.Getenv)
 	desired, err := desiredUploadNetworkPolicy(instance, []corev1.EnvVar{
